@@ -12,10 +12,10 @@ import (
 	"github.com/mgarnier-home/utils/logger"
 )
 
-// writeArchive zippe folderPath et chiffre le zip à la volée dans w : rien n'est écrit sur le disque.
+// writeArchive zippe folderPath et le chiffre à la volée pour publicKey dans w : rien n'est écrit sur le disque.
 // progress reçoit les octets source lus ; le retour est le nombre de fichiers archivés.
-func writeArchive(w io.Writer, folderPath, password string, progress func(readBytes int64)) (int, error) {
-	encHandle, err := crypto.PGP().Encryption().Password([]byte(password)).New()
+func writeArchive(w io.Writer, folderPath string, publicKey *crypto.Key, progress func(readBytes int64)) (int, error) {
+	encHandle, err := crypto.PGP().Encryption().Recipient(publicKey).New()
 	if err != nil {
 		return 0, fmt.Errorf("failed to create encryption handle: %w", err)
 	}

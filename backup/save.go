@@ -88,16 +88,6 @@ func RunSave(appConfig *config.AppConfigFile) bool {
 
 		if err != nil {
 			logger.Errorf("Failed to save: %s in %s", err, execution.TimeFormatted)
-
-			mailErr := external.SendMail(
-				appConfig.Mail,
-				appConfig.Mail.ErrorTo,
-				fmt.Sprintf("Error for %s of %s", appConfig.FileName, common.GetDateOfDay()),
-				fmt.Sprintf("Error: %s", err),
-			)
-			if mailErr != nil {
-				logger.Errorf("Failed to send mail: %s", mailErr)
-			}
 		} else {
 			logger.Infof("Successfully saved")
 		}
@@ -121,25 +111,10 @@ func save(appConfig *config.AppConfigFile, rec *stats.Store, sum *summary) error
 	sum.SourceBytes = sourceBytes
 	rec.SetSourceBytes(sourceBytes)
 
-	password, err := common.GenerateRandomString(20)
-	if err != nil {
-		return fmt.Errorf("failed to generate password: %w", err)
-	}
-
-	err = external.SendMail(
-		appConfig.Mail,
-		appConfig.Mail.InfoTo,
-		fmt.Sprintf("Infos for %s of %s", appConfig.FileName, common.GetDateOfDay()),
-		fmt.Sprintf("Archive password is : %s", password),
-	)
-	if err != nil {
-		logger.Errorf("Failed to send mail: %s", err)
-	}
-
 	lastPercent := 0.0
 	write := func(w io.Writer) error {
 		// Tourne dans la goroutine de l'envoi : CopyToRemote attend sa fin avant de rendre la main.
-		files, err := writeArchive(w, appConfig.BackupSrc, password, func(readBytes int64) {
+		files, err := writeArchive(w, appConfig.BackupSrc, config.Config.PublicKey, func(readBytes int64) {
 			percent := float64(readBytes) / float64(max(sourceBytes, 1)) * 100
 			rec.Progress(percent)
 			if percent-lastPercent > 1 {

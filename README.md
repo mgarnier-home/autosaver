@@ -14,8 +14,23 @@ Variables d'environnement :
 - `CONFIG_FILE_PATH` : chemin du fichier YAML de configuration (défaut `./data/config.yaml`).
 - `SERVER_PORT` : port HTTP (défaut `8080`).
 - `SSH_PRIVATE_KEY` : clé privée pour la copie SFTP.
+- `PGP_PUBLIC_KEY` : clé publique OpenPGP armurée qui chiffre les archives (obligatoire ; une clé
+  privée est refusée). Les `\n` littéraux d'une valeur sur une ligne sont acceptés.
 - `NTFY_SERVER`, `NTFY_TOPIC` : notifications ntfy.
 - `ENV_FILE_PATH` : fichier `.env` chargé au démarrage (dev).
+
+## Restauration
+
+Avec la clé privée correspondante (hors du homelab) :
+
+```sh
+gpg --import autosaver-private.asc   # une fois par machine
+gpg --output backup-atlas.zip --decrypt backup-atlas.zip.gpg
+unzip backup-atlas.zip -d restore/
+```
+
+Les archives d'avant la 1.3.0 se déchiffrent avec la même commande `gpg --decrypt` et le mot de
+passe reçu par mail.
 
 ## Développement
 

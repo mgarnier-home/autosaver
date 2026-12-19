@@ -40,9 +40,18 @@ func TestZipEncryptRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	privateKey, err := crypto.PGP().KeyGeneration().AddUserId("test", "test@example.com").New().GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	publicKey, err := privateKey.ToPublic()
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	var archive bytes.Buffer
 	var lastRead int64
-	nFiles, err := writeArchive(&archive, src, "secret", func(readBytes int64) { lastRead = readBytes })
+	nFiles, err := writeArchive(&archive, src, publicKey, func(readBytes int64) { lastRead = readBytes })
 	if err != nil {
 		t.Fatalf("writeArchive: %v", err)
 	}
@@ -57,7 +66,7 @@ func TestZipEncryptRoundTrip(t *testing.T) {
 		t.Errorf("%d fichiers comptés, %d attendus", nFiles, len(files))
 	}
 
-	dec, err := crypto.PGP().Decryption().Password([]byte("secret")).New()
+	dec, err := crypto.PGP().Decryption().DecryptionKey(privateKey).New()
 	if err != nil {
 		t.Fatal(err)
 	}
