@@ -13,7 +13,7 @@ var parisLocation, _ = time.LoadLocation("Europe/Paris")
 var stepNames = map[string]string{"upload": "envoi", "cleanup": "nettoyage"}
 
 // notification construit le message ntfy d'une sauvegarde ; la date vient en dernier, pas dans le titre.
-func notification(fileName string, sum *summary, err error) (title, message string, tags []string) {
+func notification(fileName string, sum *summary, err error) (title, message, tags string) {
 	name := strings.TrimSuffix(fileName, filepath.Ext(fileName))
 	duration := sum.Duration.Round(time.Second).String()
 	date := sum.StartedAt.In(parisLocation).Format("02/01/2006 15:04")
@@ -25,7 +25,7 @@ func notification(fileName string, sum *summary, err error) (title, message stri
 			fmt.Sprintf("Fichiers : %d", sum.Files),
 			date,
 		}
-		return "Sauvegarde " + name + " réussie", strings.Join(lines, "\n"), []string{"white_check_mark"}
+		return "Sauvegarde " + name + " réussie", strings.Join(lines, "\n"), "white_check_mark"
 	}
 
 	failedAt := "Échec avant le début de l'envoi"
@@ -39,7 +39,7 @@ func notification(fileName string, sum *summary, err error) (title, message stri
 		"Durée : " + duration,
 		date,
 	}
-	return "Sauvegarde " + name + " échouée", strings.Join(lines, "\n"), []string{"x"}
+	return "Sauvegarde " + name + " échouée", strings.Join(lines, "\n"), "x"
 }
 
 func formatBytes(n int64) string {

@@ -6,7 +6,7 @@ require (
 	github.com/ProtonMail/gopenpgp/v3 v3.5.2
 	github.com/charmbracelet/lipgloss v1.1.1
 	github.com/gorilla/mux v1.8.1
-	github.com/mgarnier-home/utils v1.4.0
+	github.com/mgarnier-home/utils v1.5.0
 	github.com/pkg/sftp v1.13.13
 )
 

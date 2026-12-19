@@ -10,6 +10,7 @@ import (
 	"github.com/mgarnier-home/utils/common"
 	httputils "github.com/mgarnier-home/utils/http"
 	"github.com/mgarnier-home/utils/logger"
+	"github.com/mgarnier-home/utils/ntfy"
 	"mgarnier11.fr/go/autosaver/config"
 	"mgarnier11.fr/go/autosaver/external"
 	"mgarnier11.fr/go/autosaver/stats"
@@ -93,7 +94,7 @@ func RunSave(appConfig *config.AppConfigFile) bool {
 		}
 
 		title, message, tags := notification(appConfig.FileName, sum, err)
-		if err := external.SendNotification(title, message, tags); err != nil {
+		if err := ntfy.SendNotification(title, message, tags); err != nil {
 			logger.Errorf("Failed to send ntfy notification: %s", err)
 		}
 	}()
