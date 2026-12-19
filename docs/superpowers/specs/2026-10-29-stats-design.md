@@ -52,7 +52,9 @@ JSON, dates en UTC au format RFC 3339, tailles en octets, durées en secondes en
 }
 ```
 
-- `progress` vaut `null` hors sauvegarde. `step` vaut `zip`, `encrypt`, `upload` ou `cleanup` ;
+- `progress` vaut `null` hors sauvegarde. `step` vaut `zip`, `encrypt`, `upload` ou `cleanup` (depuis
+  1.3.0, `upload` couvre compression, chiffrement et envoi, faits en flux : `zip` et `encrypt`
+  n'apparaissent plus) ;
   `startedAt` est le début de la sauvegarde, pas de l'étape.
 - `lastSuccessAt` vaut `null` tant qu'aucune sauvegarde n'a réussi.
 - `history` garde les 30 dernières exécutions, de la plus ancienne à la plus récente.

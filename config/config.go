@@ -1,29 +1,23 @@
 package config
 
 import (
+	"errors"
 	"log"
 	"path/filepath"
 	"strings"
+	"time"
+
+	"github.com/ProtonMail/gopenpgp/v3/crypto"
 
 	"github.com/mgarnier-home/utils/common"
 )
 
 type AppConfigFile struct {
 	KeepAliveUrl string            `yaml:"keepAliveUrl"`
-	Mail         *MailConfig       `yaml:"mail"`
 	FileName     string            `yaml:"fileName"`
 	BackupSrc    string            `yaml:"backupSrc"`
 	RemoteDest   *RemoteDestConfig `yaml:"remoteDest"`
 	KeepDuration int               `yaml:"keepDuration"` // in days
-}
-
-type MailConfig struct {
-	Host     string `yaml:"host"`
-	Port     int    `yaml:"port"`
-	Login    string `yaml:"login"`
-	Password string `yaml:"password"`
-	InfoTo   string `yaml:"infoTo"`
-	ErrorTo  string `yaml:"errorTo"`
 }
 
 type RemoteDestConfig struct {
@@ -38,6 +32,7 @@ type AppEnvConfig struct {
 	ConfigFilePath string
 	StatsFilePath  string
 	SSHPrivateKey  string
+	PublicKey      *crypto.Key
 
 	AppConfig *AppConfigFile
 }
@@ -61,8 +56,13 @@ func getAppEnvConfig() (appEnvConfig *AppEnvConfig) {
 	appEnvConfig.StatsFilePath = strings.TrimSuffix(appEnvConfig.ConfigFilePath, filepath.Ext(appEnvConfig.ConfigFilePath)) + ".stats.json"
 
 	appConfig := appEnvConfig.AppConfig
-	if appConfig.Mail == nil || appConfig.FileName == "" || appConfig.BackupSrc == "" || appConfig.RemoteDest == nil {
-		log.Fatalf("Invalid config file %s: mail, fileName, backupSrc and remoteDest are required", appEnvConfig.ConfigFilePath)
+	if appConfig.FileName == "" || appConfig.BackupSrc == "" || appConfig.RemoteDest == nil {
+		log.Fatalf("Invalid config file %s: fileName, backupSrc and remoteDest are required", appEnvConfig.ConfigFilePath)
+	}
+
+	appEnvConfig.PublicKey, err = parsePublicKey(common.GetEnv("PGP_PUBLIC_KEY", ""))
+	if err != nil {
+		log.Fatalf("Invalid PGP_PUBLIC_KEY: %v", err)
 	}
 
 	if appEnvConfig.AppConfig.KeepDuration == 0 {
@@ -76,4 +76,24 @@ var Config *AppEnvConfig
 
 func Load() {
 	Config = getAppEnvConfig()
+}
+
+// parsePublicKey lit la clé publique armurée qui chiffre les archives. Une clé privée est refusée :
+// elle n'a rien à faire sur les serveurs sauvegardés.
+func parsePublicKey(armored string) (*crypto.Key, error) {
+	if armored == "" {
+		return nil, errors.New("missing")
+	}
+	// Une valeur d'env sur une ligne peut garder ses \n littéraux.
+	key, err := crypto.NewKeyFromArmored(strings.ReplaceAll(armored, `\n`, "\n"))
+	if err != nil {
+		return nil, err
+	}
+	if key.IsPrivate() {
+		return nil, errors.New("private key given, the public key is expected")
+	}
+	if !key.CanEncrypt(time.Now().Unix()) {
+		return nil, errors.New("key cannot encrypt (expired, revoked or without encryption subkey)")
+	}
+	return key, nil
 }

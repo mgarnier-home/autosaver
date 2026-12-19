@@ -1,12 +1,17 @@
 package external
 
 import (
+	"bytes"
+	"errors"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/mgarnier-home/utils/logger"
+	"github.com/pkg/sftp"
 	"mgarnier11.fr/go/autosaver/config"
 )
 
@@ -82,4 +87,61 @@ func osReadDir(path string) ([]os.FileInfo, error) {
 		fileInfos = append(fileInfos, info)
 	}
 	return fileInfos, nil
+}
+
+func newMemSFTPClient(t *testing.T) *sftp.Client {
+	clientConn, serverConn := net.Pipe()
+	server := sftp.NewRequestServer(serverConn, sftp.InMemHandler())
+	go server.Serve()
+	client, err := sftp.NewClientPipe(clientConn, clientConn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { client.Close(); server.Close() })
+	return client
+}
+
+func TestStreamToRemote(t *testing.T) {
+	client := newMemSFTPClient(t)
+	content := bytes.Repeat([]byte("0123456789"), 100_000) // plusieurs paquets SFTP
+
+	sent, err := streamToRemote(client, "/archive.part", func(w io.Writer) error {
+		_, err := w.Write(content)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("streamToRemote: %v", err)
+	}
+	if sent != int64(len(content)) {
+		t.Errorf("%d octets envoyés, %d attendus", sent, len(content))
+	}
+
+	f, err := client.Open("/archive.part")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	got, err := io.ReadAll(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, content) {
+		t.Error("contenu distant différent")
+	}
+}
+
+// Une erreur de l'archivage doit remonter telle quelle et ne pas bloquer l'envoi.
+func TestStreamToRemoteWriteError(t *testing.T) {
+	client := newMemSFTPClient(t)
+	boom := errors.New("disque illisible")
+
+	_, err := streamToRemote(client, "/archive.part", func(w io.Writer) error {
+		if _, err := w.Write([]byte("début")); err != nil {
+			return err
+		}
+		return boom
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("erreur %v, %v attendue", err, boom)
+	}
 }

@@ -3,7 +3,7 @@ package backup
 import (
 	"context"
 	"fmt"
-	"os"
+	"io"
 	"sync/atomic"
 	"time"
 
@@ -29,6 +29,17 @@ var LastExecution atomic.Pointer[Execution]
 
 // Stats est ouvert par main avant le démarrage du serveur.
 var Stats *stats.Store
+
+// summary rassemble ce que les notifications affichent d'une sauvegarde.
+type summary struct {
+	StartedAt    time.Time
+	Duration     time.Duration
+	SourceBytes  int64
+	ArchiveBytes int64
+	Files        int
+	Step         string  // étape atteinte, renseignée en cas d'échec
+	Percent      float64 // progression de cette étape
+}
 
 func RunSave(appConfig *config.AppConfigFile) bool {
 	// CompareAndSwap : deux /run simultanés ne peuvent pas lancer deux sauvegardes sur le même fichier.
@@ -58,107 +69,65 @@ func RunSave(appConfig *config.AppConfigFile) bool {
 			})
 		}
 
-		timeStart := time.Now()
+		sum := &summary{StartedAt: time.Now()}
 
 		Stats.Start()
-		err := save(appConfig, Stats)
+		err := save(appConfig, Stats, sum)
+		// Lu avant Finish, qui efface la progression de l'exécution en cours.
+		if progress := Stats.Snapshot().Progress; progress != nil {
+			sum.Step, sum.Percent = progress.Step, progress.Percent
+		}
 		Stats.Finish(err)
 
-		duration := time.Since(timeStart)
+		sum.Duration = time.Since(sum.StartedAt)
 		execution := &Execution{
 			Success:       err == nil,
-			Duration:      duration,
-			TimeFormatted: duration.Round(time.Second).String(),
+			Duration:      sum.Duration,
+			TimeFormatted: sum.Duration.Round(time.Second).String(),
 		}
 		LastExecution.Store(execution)
 
 		if err != nil {
 			logger.Errorf("Failed to save: %s in %s", err, execution.TimeFormatted)
-
-			err = external.SendMail(
-				appConfig.Mail,
-				appConfig.Mail.ErrorTo,
-				fmt.Sprintf("Error for %s of %s", appConfig.FileName, common.GetDateOfDay()),
-				fmt.Sprintf("Error: %s", err),
-			)
-			if err != nil {
-				logger.Errorf("Failed to send mail: %s", err)
-			}
-
-			err = ntfy.SendNotification(
-				"Autosaver",
-				fmt.Sprintf("🔴 Backup of %s failed in %s", appConfig.FileName, execution.TimeFormatted),
-				"bomb",
-			)
-			if err != nil {
-				logger.Errorf("Failed to send ntfy notification: %s", err)
-			}
-
-			return
 		} else {
-			err = ntfy.SendNotification(
-				"Autosaver",
-				fmt.Sprintf("🟢 Backup of %s success in %s", appConfig.FileName, execution.TimeFormatted),
-				"partying_face",
-			)
-			if err != nil {
-				logger.Errorf("Failed to send ntfy notification: %s", err)
-			}
-
+			logger.Infof("Successfully saved")
 		}
-		logger.Infof("Successfully saved")
+
+		title, message, tags := notification(appConfig.FileName, sum, err)
+		if err := ntfy.SendNotification(title, message, tags); err != nil {
+			logger.Errorf("Failed to send ntfy notification: %s", err)
+		}
 	}()
 
 	return true
 }
 
-func save(appConfig *config.AppConfigFile, rec *stats.Store) error {
+func save(appConfig *config.AppConfigFile, rec *stats.Store, sum *summary) error {
+	logger.Infof("Starting backup of %s", appConfig.BackupSrc)
 
-	logger.Infof("Starting backup")
-	var err error
-
-	encryptedFileName := appConfig.FileName + ".gpg"
-	// Les archives sont écrites hors volume : sans ce nettoyage, elles s'accumulent dans le conteneur.
-	defer os.Remove(appConfig.FileName)
-	defer os.Remove(encryptedFileName)
-
-	rec.Step("zip")
-	sourceBytes, err := zipFolder(appConfig.BackupSrc, appConfig.FileName, rec)
+	sourceBytes, err := common.GetDirSize(appConfig.BackupSrc)
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to get folder size: %w", err)
 	}
+	sum.SourceBytes = sourceBytes
 	rec.SetSourceBytes(sourceBytes)
 
-	rec.Step("encrypt")
-	password, err := encryptFile(appConfig.FileName, encryptedFileName, rec)
-	if err != nil {
+	lastPercent := 0.0
+	write := func(w io.Writer) error {
+		// Tourne dans la goroutine de l'envoi : CopyToRemote attend sa fin avant de rendre la main.
+		files, err := writeArchive(w, appConfig.BackupSrc, config.Config.PublicKey, func(readBytes int64) {
+			percent := float64(readBytes) / float64(max(sourceBytes, 1)) * 100
+			rec.Progress(percent)
+			if percent-lastPercent > 1 {
+				lastPercent = percent
+				logger.Infof("Backup progress: %d%%", int(percent))
+			}
+		})
+		sum.Files = files
 		return err
 	}
-	if info, err := os.Stat(encryptedFileName); err == nil {
-		rec.SetArchiveBytes(info.Size())
-	}
 
-	err = external.SendMail(
-		appConfig.Mail,
-		appConfig.Mail.InfoTo,
-		fmt.Sprintf("Infos for %s of %s", appConfig.FileName, common.GetDateOfDay()),
-		fmt.Sprintf("Archive password is : %s", password),
-	)
-	if err != nil {
-		logger.Errorf("Failed to send mail: %s", err)
-	}
-
-	if appConfig.RemoteDest != nil {
-		err = external.CopyToRemote(
-			appConfig.RemoteDest,
-			encryptedFileName,
-			rec,
-		)
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
-
+	sum.ArchiveBytes, err = external.CopyToRemote(appConfig.RemoteDest, appConfig.FileName+".gpg", write, rec)
+	rec.SetArchiveBytes(sum.ArchiveBytes)
+	return err
 }
