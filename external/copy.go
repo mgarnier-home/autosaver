@@ -2,6 +2,7 @@ package external
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -11,7 +12,6 @@ import (
 	"github.com/mgarnier-home/utils/common"
 	"github.com/mgarnier-home/utils/logger"
 	sshutils "github.com/mgarnier-home/utils/ssh"
-	sftpUtils "github.com/mgarnier-home/utils/ssh/sftp"
 	"github.com/pkg/sftp"
 	"mgarnier11.fr/go/autosaver/config"
 	"mgarnier11.fr/go/autosaver/stats"
@@ -81,9 +81,12 @@ func deleteOldFolders(
 	return nil
 }
 
-func CopyToRemote(remoteDest *config.RemoteDestConfig, srcFile string, rec *stats.Store) error {
+// CopyToRemote envoie sur la destination ce que write écrit, sans passer par le disque local.
+// L'archive est écrite sous un nom en .part puis renommée : un envoi interrompu ne laisse jamais
+// d'archive tronquée sous le nom final. Le retour est la taille de l'archive envoyée.
+func CopyToRemote(remoteDest *config.RemoteDestConfig, fileName string, write func(io.Writer) error, rec *stats.Store) (int64, error) {
 	rec.Step("upload")
-	logger.Infof("Copying backup to remote dest")
+	logger.Infof("Streaming backup to remote dest")
 
 	sshClient, err := sshutils.GetSSHClient(
 		remoteDest.SSHUser,
@@ -92,7 +95,7 @@ func CopyToRemote(remoteDest *config.RemoteDestConfig, srcFile string, rec *stat
 		config.Config.SSHPrivateKey,
 	)
 	if err != nil {
-		return fmt.Errorf("failed to get SSH client: %w", err)
+		return 0, fmt.Errorf("failed to get SSH client: %w", err)
 	}
 	defer sshClient.Close()
 
@@ -100,40 +103,41 @@ func CopyToRemote(remoteDest *config.RemoteDestConfig, srcFile string, rec *stat
 
 	sftpClient, err := sftp.NewClient(sshClient)
 	if err != nil {
-		return fmt.Errorf("failed to create SFTP client: %w", err)
+		return 0, fmt.Errorf("failed to create SFTP client: %w", err)
 	}
 	defer sftpClient.Close()
 
+	dayDir := filepath.Join(remoteDest.SSHPath, common.GetDateOfDay())
 	err = createBackupFolder(
 		sftpClient.Stat,
 		func(path string, perm os.FileMode) error {
 			return sftpClient.MkdirAll(path)
 		},
-		"./"+filepath.Join(remoteDest.SSHPath, common.GetDateOfDay()),
+		"./"+dayDir,
 	)
 	if err != nil {
-		return fmt.Errorf("failed to create backup folder: %w", err)
+		return 0, fmt.Errorf("failed to create backup folder: %w", err)
 	}
 
-	lastCopyPercent := 0.0
+	finalPath := filepath.Join(dayDir, filepath.Base(fileName))
+	partPath := finalPath + ".part"
 
-	err = sftpUtils.LocalToRemoteProgress(
-		sshClient,
-		srcFile,
-		filepath.Join(remoteDest.SSHPath, common.GetDateOfDay(), filepath.Base(srcFile)),
-		func(current int64, percent float64, total int64) {
-			rec.Progress(percent)
-			if percent-lastCopyPercent > 1 {
-				lastCopyPercent = percent
-				logger.Infof("Copying backup to remote dest: %d", int(percent))
-
-			}
-		},
-	)
-
+	archiveBytes, err := streamToRemote(sftpClient, partPath, write)
 	if err != nil {
-		return fmt.Errorf("failed to copy backup: %w", err)
+		if rmErr := sftpClient.Remove(partPath); rmErr != nil && !os.IsNotExist(rmErr) {
+			logger.Errorf("Failed to remove partial archive %s: %s", partPath, rmErr)
+		}
+		return archiveBytes, fmt.Errorf("failed to copy backup: %w", err)
 	}
+
+	// Rename SFTP n'écrase pas : une archive du même jour (deuxième /run) est retirée d'abord.
+	if err := sftpClient.Remove(finalPath); err != nil && !os.IsNotExist(err) {
+		return archiveBytes, fmt.Errorf("failed to remove previous archive %s: %w", finalPath, err)
+	}
+	if err := sftpClient.Rename(partPath, finalPath); err != nil {
+		return archiveBytes, fmt.Errorf("failed to rename %s: %w", partPath, err)
+	}
+
 	logger.Infof("Successfully copied backup to remote dest")
 
 	// Après l'envoi seulement : une série d'échecs ne doit pas effacer les sauvegardes existantes.
@@ -144,8 +148,37 @@ func CopyToRemote(remoteDest *config.RemoteDestConfig, srcFile string, rec *stat
 		remoteDest.SSHPath,
 	)
 	if err != nil {
-		return fmt.Errorf("failed to delete old folders: %w", err)
+		return archiveBytes, fmt.Errorf("failed to delete old folders: %w", err)
 	}
 
-	return nil
+	return archiveBytes, nil
+}
+
+// streamToRemote fait tourner write dans une goroutine reliée par un pipe à l'envoi SFTP.
+// ReadFromWithConcurrency garde plusieurs écritures en vol : le débit ne dépend pas de la latence.
+func streamToRemote(sftpClient *sftp.Client, remotePath string, write func(io.Writer) error) (int64, error) {
+	remote, err := sftpClient.Create(remotePath)
+	if err != nil {
+		return 0, fmt.Errorf("failed to create %s: %w", remotePath, err)
+	}
+	defer remote.Close()
+
+	pr, pw := io.Pipe()
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(writeDone)
+		// L'erreur de write devient celle de la lecture : c'est elle que l'envoi renvoie.
+		pw.CloseWithError(write(pw))
+	}()
+
+	sent, err := remote.ReadFromWithConcurrency(pr, 0)
+	// Débloque write si l'envoi a échoué, puis attend qu'il ait lâché les fichiers source.
+	pr.CloseWithError(err)
+	<-writeDone
+	if err != nil {
+		return sent, err
+	}
+
+	// Close confirme les dernières écritures : son erreur signale une archive incomplète.
+	return sent, remote.Close()
 }

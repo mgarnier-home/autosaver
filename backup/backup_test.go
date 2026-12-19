@@ -2,15 +2,14 @@ package backup
 
 import (
 	"archive/zip"
+	"bytes"
 	"io"
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/ProtonMail/gopenpgp/v3/crypto"
 	"github.com/mgarnier-home/utils/logger"
-	"mgarnier11.fr/go/autosaver/stats"
 )
 
 func TestMain(m *testing.M) {
@@ -18,7 +17,7 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// Une sauvegarde n'a de valeur que si on sait la relire : zip, chiffrement, puis l'inverse.
+// Une sauvegarde n'a de valeur que si on sait la relire : zip chiffré en flux, puis l'inverse.
 func TestZipEncryptRoundTrip(t *testing.T) {
 	src := t.TempDir()
 	files := map[string]string{
@@ -41,53 +40,36 @@ func TestZipEncryptRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	out := t.TempDir()
-	zipPath := filepath.Join(out, "backup.zip")
-	gpgPath := zipPath + ".gpg"
-
-	rec := stats.Open(filepath.Join(out, "s.stats.json"), time.Now)
-	sourceBytes, err := zipFolder(src, zipPath, rec)
+	var archive bytes.Buffer
+	var lastRead int64
+	nFiles, err := writeArchive(&archive, src, "secret", func(readBytes int64) { lastRead = readBytes })
 	if err != nil {
-		t.Fatalf("zipFolder: %v", err)
+		t.Fatalf("writeArchive: %v", err)
 	}
 	contentBytes := 0
 	for _, content := range files {
 		contentBytes += len(content)
 	}
-	if sourceBytes < int64(contentBytes) {
-		t.Errorf("taille source %d, au moins %d attendus", sourceBytes, contentBytes)
+	if lastRead != int64(contentBytes) {
+		t.Errorf("progression finale %d octets, %d attendus", lastRead, contentBytes)
 	}
-	password, err := encryptFile(zipPath, gpgPath, rec)
-	if err != nil {
-		t.Fatalf("encryptFile: %v", err)
+	if nFiles != len(files) {
+		t.Errorf("%d fichiers comptés, %d attendus", nFiles, len(files))
 	}
 
-	encrypted, err := os.ReadFile(gpgPath)
+	dec, err := crypto.PGP().Decryption().Password([]byte("secret")).New()
 	if err != nil {
 		t.Fatal(err)
 	}
-	dec, err := crypto.PGP().Decryption().Password([]byte(password)).New()
-	if err != nil {
-		t.Fatal(err)
-	}
-	decrypted, err := dec.Decrypt(encrypted, crypto.Auto)
+	decrypted, err := dec.Decrypt(archive.Bytes(), crypto.Auto)
 	if err != nil {
 		t.Fatalf("déchiffrement: %v", err)
 	}
 
-	original, err := os.ReadFile(zipPath)
+	zr, err := zip.NewReader(bytes.NewReader(decrypted.Bytes()), int64(len(decrypted.Bytes())))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(decrypted.Bytes()) != string(original) {
-		t.Fatal("le fichier déchiffré diffère du zip d'origine")
-	}
-
-	zr, err := zip.OpenReader(zipPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer zr.Close()
 
 	got := map[string]string{}
 	for _, f := range zr.File {
@@ -116,26 +98,5 @@ func TestZipEncryptRoundTrip(t *testing.T) {
 	}
 	if len(got) != len(files) {
 		t.Errorf("%d fichiers dans le zip, %d attendus", len(got), len(files))
-	}
-}
-
-func TestEncryptFileUsesFreshPassword(t *testing.T) {
-	dir := t.TempDir()
-	in := filepath.Join(dir, "in")
-	if err := os.WriteFile(in, []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	rec := stats.Open(filepath.Join(dir, "s.stats.json"), time.Now)
-	p1, err := encryptFile(in, filepath.Join(dir, "out1"), rec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p2, err := encryptFile(in, filepath.Join(dir, "out2"), rec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if p1 == "" || p1 == p2 {
-		t.Errorf("mots de passe attendus non vides et différents, obtenus %q et %q", p1, p2)
 	}
 }
