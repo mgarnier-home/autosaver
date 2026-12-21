@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"testing"
 	"time"
+
+	"mgarnier11.fr/go/autosaver/config"
 )
 
 type clock struct{ t time.Time }
@@ -181,5 +183,38 @@ func TestInterruptedRunIsRecordedAtRestart(t *testing.T) {
 	// L'interruption n'est comptée qu'une fois.
 	if again := Open(path, c.now).Snapshot(); len(again.History) != 2 || again.ConsecutiveFailures != 1 {
 		t.Errorf("second redémarrage : %+v", again)
+	}
+}
+
+func TestPendingStartsSurviveRestart(t *testing.T) {
+	c := newClock()
+	path := statePath(t)
+	s := Open(path, c.now)
+	immich := config.StopConfig{Path: "immich/db", Host: "athena", Stack: "immich"}
+	authelia := config.StopConfig{Path: "network/authelia", Host: "apollon", Stack: "network", Service: "authelia"}
+
+	s.AddPendingStart(immich)
+	s.AddPendingStart(immich) // pas de doublon
+	s.AddPendingStart(authelia)
+
+	reopened := Open(path, c.now)
+	if got := reopened.PendingStarts(); len(got) != 2 || !got[0].SameTarget(immich) || !got[1].SameTarget(authelia) {
+		t.Fatalf("après redémarrage : %+v", got)
+	}
+	reopened.RemovePendingStart(immich)
+	if got := Open(path, c.now).PendingStarts(); len(got) != 1 || !got[0].SameTarget(authelia) {
+		t.Errorf("après relance d'immich : %+v", got)
+	}
+}
+
+func TestWarningsAreRecorded(t *testing.T) {
+	c := newClock()
+	s := Open(statePath(t), c.now)
+	s.Warn("hors exécution : ignorée")
+	s.Start()
+	s.Warn("immich (athena) : arrêt impossible")
+	s.Finish(nil)
+	if got := s.Snapshot().History[0]; !got.Success || !reflect.DeepEqual(got.Warnings, []string{"immich (athena) : arrêt impossible"}) {
+		t.Errorf("exécution : %+v", got)
 	}
 }

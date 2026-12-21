@@ -86,8 +86,10 @@ vide. Dans les compose de la stack `backup`, elle se compose de variables exista
 **Validation au démarrage** (`log.Fatalf`, comme les autres erreurs de config) :
 
 - chemins de `exclude` et de `stops` relatifs, propres (`filepath.Clean` identique, pas de `..`) ;
-- un chemin de `stops` n'est ni dans un autre chemin de `stops`, ni dans un `exclude`, et
-  inversement ;
+- deux chemins de `stops` ne sont pas imbriqués, et un chemin de `stops` n'est pas dans un
+  `exclude` ; un `exclude` peut être dans un chemin de `stops` (ex. `paperless/export`) : il est
+  sauté pendant la copie, et la commande `rsync` de `RESTORE.md` reçoit un `--exclude` pour ne
+  pas l'effacer à la restauration ;
 - `host` et `stack` non vides ; `stack` ne vaut ni `orchestrator` ni `backup` (arrêter l'API ou
   autosaver lui-même empêcherait la relance) ;
 - `ORCHESTRATOR_URL` présent si `stops` n'est pas vide.

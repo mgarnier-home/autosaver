@@ -16,6 +16,8 @@ func main() {
 	config.Load()
 	logger.InitAppLogger("GO-AUTOSAVER")
 	backup.Stats = stats.Open(config.Config.StatsFilePath, time.Now)
+	// Une sauvegarde interrompue (redémarrage, plantage) a pu laisser des stacks arrêtées.
+	go backup.RestartPendingStacks()
 
 	api := server.NewServer(config.Config.ServerPort)
 	api.Start()

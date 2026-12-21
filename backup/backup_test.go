@@ -49,9 +49,12 @@ func TestZipEncryptRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var archive bytes.Buffer
+	var out bytes.Buffer
 	var lastRead int64
-	nFiles, err := writeArchive(&archive, src, publicKey, func(readBytes int64) { lastRead = readBytes })
+	nFiles, err := writeArchive(&out, publicKey, func(readBytes int64) { lastRead = readBytes }, func(a *archive) error {
+		_, err := a.addTree(src, ".", nil)
+		return err
+	})
 	if err != nil {
 		t.Fatalf("writeArchive: %v", err)
 	}
@@ -70,7 +73,7 @@ func TestZipEncryptRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	decrypted, err := dec.Decrypt(archive.Bytes(), crypto.Auto)
+	decrypted, err := dec.Decrypt(out.Bytes(), crypto.Auto)
 	if err != nil {
 		t.Fatalf("déchiffrement: %v", err)
 	}

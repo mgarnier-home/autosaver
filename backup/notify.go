@@ -17,13 +17,20 @@ func notification(fileName string, sum *summary, err error) (title, message, tag
 	name := strings.TrimSuffix(fileName, filepath.Ext(fileName))
 	duration := sum.Duration.Round(time.Second).String()
 	date := sum.StartedAt.In(parisLocation).Format("02/01/2006 15:04")
+	var warnings []string
+	for _, w := range sum.Warnings {
+		warnings = append(warnings, "⚠️ "+w)
+	}
 
 	if err == nil {
 		lines := []string{
 			"Taille : " + formatBytes(sum.ArchiveBytes) + " (source " + formatBytes(sum.SourceBytes) + ")",
 			"Durée : " + duration,
 			fmt.Sprintf("Fichiers : %d", sum.Files),
-			date,
+		}
+		lines = append(append(lines, warnings...), date)
+		if len(warnings) > 0 {
+			return "Sauvegarde " + name + " réussie avec alertes", strings.Join(lines, "\n"), "warning"
 		}
 		return "Sauvegarde " + name + " réussie", strings.Join(lines, "\n"), "white_check_mark"
 	}
@@ -37,8 +44,8 @@ func notification(fileName string, sum *summary, err error) (title, message, tag
 		failedAt,
 		"Taille : " + formatBytes(sum.SourceBytes),
 		"Durée : " + duration,
-		date,
 	}
+	lines = append(append(lines, warnings...), date)
 	return "Sauvegarde " + name + " échouée", strings.Join(lines, "\n"), "x"
 }
 
