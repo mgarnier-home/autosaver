@@ -39,7 +39,14 @@ func TestNotification(t *testing.T) {
 		t.Errorf("la date doit être la dernière ligne :\n%s", message)
 	}
 
-	sum.Step = ""
+	sum.Warnings = []string{"immich (athena) : arrêt impossible, copie à chaud : timeout"}
+	title, message, tags := notification("backup-atlas.zip", &summary{StartedAt: sum.StartedAt, Warnings: sum.Warnings}, nil)
+	if title != "Sauvegarde backup-atlas réussie avec alertes" || tags != "warning" ||
+		!strings.HasSuffix(message, "\n⚠️ immich (athena) : arrêt impossible, copie à chaud : timeout\n19/12/2026 02:00") {
+		t.Errorf("succès avec alertes : %q %q\n%s", title, tags, message)
+	}
+
+	sum.Step, sum.Warnings = "", nil
 	if _, message, _ = notification("backup-atlas.zip", sum, errors.New("ssh")); !strings.Contains(message, "Échec avant le début de l'envoi") {
 		t.Errorf("échec avant l'envoi mal décrit :\n%s", message)
 	}

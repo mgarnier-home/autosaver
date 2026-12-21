@@ -7,10 +7,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/mgarnier-home/utils/logger"
+	"mgarnier11.fr/go/autosaver/config"
 )
 
 const maxHistory = 30
@@ -30,6 +32,7 @@ type Run struct {
 	Steps           map[string]int64 `json:"steps"`
 	SourceBytes     int64            `json:"sourceBytes"`
 	ArchiveBytes    int64            `json:"archiveBytes"`
+	Warnings        []string         `json:"warnings,omitempty"`
 }
 
 type Snapshot struct {
@@ -46,6 +49,8 @@ type state struct {
 	ConsecutiveFailures int        `json:"consecutiveFailures"`
 	History             []Run      `json:"history"`
 	CurrentStartedAt    *time.Time `json:"currentStartedAt,omitempty"`
+	// PendingStarts : stacks arrêtées par autosaver et pas encore relancées.
+	PendingStarts []config.StopConfig `json:"pendingStarts,omitempty"`
 }
 
 type Store struct {
@@ -133,6 +138,39 @@ func (s *Store) SetArchiveBytes(n int64) {
 	if s.current != nil {
 		s.current.ArchiveBytes = n
 	}
+}
+
+// Warn ajoute une alerte à l'exécution en cours : la sauvegarde aboutit, mais pas comme prévu.
+func (s *Store) Warn(msg string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.current != nil {
+		s.current.Warnings = append(s.current.Warnings, msg)
+	}
+}
+
+// AddPendingStart est appelé avant l'arrêt d'une stack et enregistré aussitôt : si autosaver
+// s'arrête avant la relance, il la retrouve au démarrage.
+func (s *Store) AddPendingStart(target config.StopConfig) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !slices.ContainsFunc(s.state.PendingStarts, target.SameTarget) {
+		s.state.PendingStarts = append(s.state.PendingStarts, target)
+	}
+	s.save()
+}
+
+func (s *Store) RemovePendingStart(target config.StopConfig) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.state.PendingStarts = slices.DeleteFunc(s.state.PendingStarts, target.SameTarget)
+	s.save()
+}
+
+func (s *Store) PendingStarts() []config.StopConfig {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.state.PendingStarts)
 }
 
 func (s *Store) Finish(err error) {
