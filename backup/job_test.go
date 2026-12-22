@@ -156,12 +156,15 @@ func TestJobBacksUpStoppedFoldersBetweenStopAndStart(t *testing.T) {
 		"restic restore 00000002:/backups/docker-data/paperless --target ${ATLAS_DOCKER_DATA}/paperless --delete --exclude /export\n",
 		"restic restore 00000003:/backups/s3 --target /export/s3 --delete\n",
 		"restic restore 00000004:/backups/docker-data --target ${ATLAS_DOCKER_DATA}\n",
-		"restic restore 00000004:/backups/s3 --target /export/s3\n",
 		"- `docker-data/ollama`",
 	} {
 		if !strings.Contains(doc, want) {
 			t.Errorf("RESTORE.md sans %q :\n%s", want, doc)
 		}
+	}
+	// s3 est entièrement dans stops : absent du reste, il n'est restauré qu'en section 2.
+	if strings.Contains(doc, "00000004:/backups/s3") {
+		t.Errorf("RESTORE.md restaure s3 depuis le reste, où il n'est pas :\n%s", doc)
 	}
 	if strings.Contains(doc, "⚠️") || strings.Contains(doc, "Alertes") {
 		t.Errorf("RESTORE.md signale une alerte sans raison :\n%s", doc)
@@ -173,18 +176,33 @@ func TestJobPrunesAndChecksOnSunday(t *testing.T) {
 	if _, err := runJob(t, testConfig(), f, sunday); err != nil {
 		t.Fatal(err)
 	}
-	// Semaine ISO 52 : 52 % 12 + 1 = 5.
-	if got := f.events[len(f.events)-3:]; !slices.Equal(got, []string{"forget 7 12", "prune", "check 5/12"}) {
+	if got := f.events[len(f.events)-3:]; !slices.Equal(got, []string{"forget 7 12", "prune", "check 10/12"}) {
 		t.Errorf("fin du dimanche : %v", got)
 	}
 
-	f = &fake{fail: map[string]error{"check 5/12": errors.New("pack abîmé")}}
+	f = &fake{fail: map[string]error{"check 10/12": errors.New("pack abîmé")}}
 	_, err := runJob(t, testConfig(), f, sunday)
 	if se := (*stepError)(nil); !errors.As(err, &se) || se.step != "check" {
 		t.Errorf("erreur : %v", err)
 	}
 	if len(f.alerts) != 1 || !strings.Contains(f.alerts[0], "Dépôt restic de atlas à vérifier") {
 		t.Errorf("alertes : %v", f.alerts)
+	}
+}
+
+// Chaque dimanche relit la fraction suivante, y compris au passage d'une année de 53 semaines ISO
+// (2026) et aux changements d'heure.
+func TestCheckSubsetAdvancesEverySunday(t *testing.T) {
+	prev := checkSubset(sunday)
+	for week := 1; week <= 60; week++ {
+		got := checkSubset(sunday.AddDate(0, 0, 7*week))
+		var p, g int
+		fmt.Sscanf(prev, "%d/12", &p)
+		fmt.Sscanf(got, "%d/12", &g)
+		if g != p%12+1 {
+			t.Fatalf("semaine %d : %s après %s", week, got, prev)
+		}
+		prev = got
 	}
 }
 

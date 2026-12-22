@@ -80,6 +80,10 @@ func restoreDoc(cfg *config.AppConfigFile, startedAt time.Time, tag string, stop
 	}
 	slices.Sort(tops)
 	for _, top := range tops {
+		// Un dossier de premier niveau entièrement dans stops n'est pas dans ce snapshot.
+		if slices.ContainsFunc(cfg.Stops, func(s config.StopConfig) bool { return slices.Contains(s.Paths, top) }) {
+			continue
+		}
 		p("restic restore %s:%s --target %s", shortID(rest.ID), filepath.Join(cfg.BackupSrc, top), cfg.HostPath(top))
 	}
 	p("```")

@@ -58,6 +58,10 @@ stops:                                # sauvegardés stack arrêtée, dans cet o
     service: authelia                 # optionnel : n'arrêter que ce service
 ```
 
+restic garde son cache (index, arbres des snapshots) dans `/root/.cache`. Y monter un volume local,
+propre à chaque hôte et hors de `backupSrc`, évite de tout retélécharger après une recréation du
+conteneur.
+
 Au démarrage, chaque dossier de premier niveau de `backupSrc` doit avoir une entrée dans
 `restorePaths`, et chaque chemin de `stops` doit exister.
 

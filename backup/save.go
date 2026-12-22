@@ -234,8 +234,7 @@ func (j *job) backup(paths, excludes []string, tags ...string) (string, error) {
 // check relit chaque dimanche un douzième des données, un autre chaque semaine : tout le dépôt est
 // relu en douze semaines. Un échec signale des données abîmées : il a sa propre alerte.
 func (j *job) check() error {
-	_, week := j.sum.StartedAt.In(parisLocation).ISOWeek()
-	err := j.repo.Check(fmt.Sprintf("%d/12", week%12+1))
+	err := j.repo.Check(checkSubset(j.sum.StartedAt))
 	if err != nil {
 		title := "Dépôt restic de " + j.cfg.Host + " à vérifier"
 		message := fmt.Sprintf("restic check a échoué : %v\nÀ lancer : restic check --read-data", err)
@@ -244,6 +243,13 @@ func (j *job) check() error {
 		}
 	}
 	return err
+}
+
+// checkSubset compte les semaines depuis l'epoch, pas les semaines ISO : la fraction avance de 1
+// chaque dimanche, même au changement d'année.
+func checkSubset(t time.Time) string {
+	week := t.Unix() / (7 * 24 * 3600)
+	return fmt.Sprintf("%d/12", week%12+1)
 }
 
 func save(cfg *config.AppConfigFile, rec *stats.Store, sum *summary) error {
