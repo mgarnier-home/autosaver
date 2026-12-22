@@ -2,6 +2,7 @@ package backup
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/mgarnier-home/utils/logger"
@@ -20,30 +21,39 @@ var (
 	sendNotification = ntfy.SendNotification
 )
 
-// stoppedCopy est ce que RESTORE.md dit d'un dossier copié stack arrêtée.
-type stoppedCopy struct {
-	Stop    config.StopConfig
-	Tree    tree
-	HotCopy string // erreur de l'arrêt : le dossier a été copié pendant que l'appli tournait
+// snapshotResult est un snapshot de la nuit : son identifiant, ou l'erreur qui l'a empêché.
+type snapshotResult struct {
+	ID  string
+	Err error
 }
 
-// copyStopped copie stop.Path stack arrêtée. La stack est relancée même si l'arrêt ou la copie
-// échouent : l'arrêt a pu réussir en partie.
-func (j *job) copyStopped(a *archive, stop config.StopConfig) (stoppedCopy, error) {
-	result := stoppedCopy{Stop: stop}
+// stoppedSnapshot est ce que RESTORE.md dit d'une entrée de stops.
+type stoppedSnapshot struct {
+	snapshotResult
+	Stop    config.StopConfig
+	HotCopy string // erreur de l'arrêt : sauvegardé pendant que l'appli tournait
+}
+
+// backupStopped sauvegarde stop.Paths stack arrêtée. La stack est relancée même si l'arrêt ou le
+// snapshot échouent : l'arrêt a pu réussir en partie.
+func (j *job) backupStopped(stop config.StopConfig, tag string) stoppedSnapshot {
+	result := stoppedSnapshot{Stop: stop}
 
 	j.rec.AddPendingStart(stop)
-	logger.Infof("Stopping %s to copy %s", stop.Label(), stop.Path)
+	logger.Infof("Stopping %s to back up %s", stop.Label(), strings.Join(stop.Paths, ", "))
 	if err := j.stack(stop, "stop"); err != nil {
 		result.HotCopy = err.Error()
-		j.warn(fmt.Sprintf("%s : arrêt impossible, copie à chaud : %s", stop.Label(), err))
+		j.warn(fmt.Sprintf("%s : arrêt impossible, sauvegarde à chaud : %s", stop.Label(), err))
 	}
 
-	var err error
-	result.Tree, err = a.addTree(j.cfg.BackupSrc, stop.Path, j.excluded)
+	var paths []string
+	for _, p := range stop.Paths {
+		paths = append(paths, j.abs(p))
+	}
+	result.ID, result.Err = j.backup(paths, j.excludes(), tag, "stop")
 
 	startStack(stop, j.stack, j.rec, j.warn)
-	return result, err
+	return result
 }
 
 // startStack relance target avec plusieurs essais. En cas d'échec, target reste dans les

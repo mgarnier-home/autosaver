@@ -126,19 +126,21 @@ stops:
   `backupSrc`. Un dossier de premier niveau sans entrée est refusé à la validation.
 - `exclude` garde son sens (chemins relatifs à `backupSrc`).
 
-**Validation au démarrage** (en plus de celle de la 2.0.0) : `host`, `repository` et
-`RESTIC_PASSWORD` obligatoires ; `retention.daily` et `retention.monthly` positifs ; chaque
-chemin de `paths` existe et n'en chevauche aucun autre.
+**Validation au démarrage** (en plus de celle de la 2.0.0) : `host`, un `backupSrc` absolu,
+`repository`, `RESTIC_PASSWORD` et `SSH_PRIVATE_KEY` obligatoires ; `retention` vaut 7 jours et
+12 mois par défaut, jamais négatif ; chaque chemin de `paths` existe et n'en chevauche aucun autre.
 La liste des stacks interdites reste `orchestrator` et `backup` : `storage` est autorisée.
 
 ## Accès au dépôt
 
-- L'image embarque `restic` (copié de l'image officielle, version épinglée par digest) et
-  `openssh-client` : le backend SFTP de restic appelle `ssh`.
-- Au démarrage, autosaver écrit `SSH_PRIVATE_KEY` dans un fichier en `0600` hors de `/config`, et
-  un `~/.ssh/config` pour l'hôte de la storage box : port, utilisateur, clé, et
-  `UserKnownHostsFile /config/known_hosts` avec `StrictHostKeyChecking accept-new`. La clé d'hôte
-  est ainsi enregistrée au premier contact et vérifiée ensuite.
+- L'image part de l'image officielle de restic (0.20.0, épinglée par digest), qui contient aussi
+  le client `ssh` qu'appelle le backend SFTP.
+- À chaque sauvegarde, autosaver écrit `SSH_PRIVATE_KEY` dans un fichier en `0600` hors de
+  `/config` et passe à ssh, par `-o sftp.args=…`, la clé et `UserKnownHostsFile
+  /config/known_hosts` avec `StrictHostKeyChecking accept-new` : la clé d'hôte est enregistrée au
+  premier contact et vérifiée ensuite.
+- Le dépôt est `sftp://<utilisateur>@<hôte>:<port>/<path>` : un seul `/` rend `path` relatif au
+  dossier de connexion.
 - `RESTIC_PASSWORD` est passé à restic par l'environnement, jamais en argument.
 - Si le dépôt n'existe pas (`restic cat config` répond que le dépôt est absent), autosaver le crée
   avec `restic init`. Toute autre erreur fait échouer la sauvegarde : on ne réinitialise jamais un
@@ -163,7 +165,7 @@ La liste des stacks interdites reste `orchestrator` et `backup` : `storage` est 
    tourne chaque semaine (numéro de semaine modulo 12, plus 1). Toutes les données sont ainsi
    relues en douze semaines, environ 5,5 Go par semaine pour atlas.
 
-Chaque `restic backup` porte `--host <host>`, l'étiquette `run-<date et heure de début>`, et
+Chaque `restic backup` porte `--host <host>`, l'étiquette `run-<AAAA-MM-JJ-HHMM>` (début, heure de Paris), et
 `stop` ou `reste`. L'identifiant renvoyé par `--json` (`snapshot_id` du message `summary`) est
 gardé pour `RESTORE.md`.
 
@@ -191,7 +193,7 @@ alerte ntfy avec la commande `orchestrator-cli` à lancer à la main.
 - `archiveBytes` : octets réellement envoyés, après déduplication et compression
   (`data_added_packed`).
 
-`steps` reçoit les étapes `stops`, `backup`, `restoreDoc`, `forget` et, le dimanche, `prune` et
+`steps` reçoit les étapes `prepare`, `stops`, `backup`, `restoreDoc`, `forget` et, le dimanche, `prune` et
 `check`. La progression de l'étape en cours vient des messages `status` de `restic backup --json`
 (`percent_done`), snapshot par snapshot.
 
@@ -208,11 +210,11 @@ atlas :
 
 ## 0. Accès au dépôt
 
-    export RESTIC_REPOSITORY=sftp:<utilisateur>@<storage box>:restic/atlas
+    export RESTIC_REPOSITORY=sftp://<utilisateur>@<storage box>:23/restic/atlas
     export RESTIC_PASSWORD=…        # conservé hors du homelab
-    restic snapshots --tag run-2026-12-22T02:30
+    restic snapshots --tag run-2026-12-22-0230
 
-Ce fichier lui-même : `restic dump latest --tag restore-doc RESTORE.md`.
+Ce fichier lui-même : `restic dump latest --tag restore-doc /RESTORE.md`.
 
 ## 1. Reprendre les compose de cette date
 

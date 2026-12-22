@@ -1,13 +1,16 @@
 # autosaver
 
-Service de sauvegarde : zippe et chiffre un dossier à la volée vers un hôte distant en SFTP. Les
-dossiers qui contiennent des bases ouvertes sont copiés pendant que leur stack est arrêtée (par
-l'API d'orchestrator-cli), puis la stack est relancée. Rien
-n'est écrit sur le disque local : la sauvegarde ne demande pas d'espace libre. L'archive est
-envoyée sous le nom `<fichier>.gpg.part`, renommée à la fin, et supprimée en cas d'échec. Une sauvegarde se lance avec `GET /run` ; `GET /last` donne le résultat de la
-dernière exécution, et `GET /stats` l'historique des 30 dernières (JSON, format décrit dans
-`docs/superpowers/specs/2026-10-29-stats-design.md`). Cet historique est conservé dans
-`<config>.stats.json`, à côté du fichier de configuration.
+Service de sauvegarde : envoie chaque nuit un dossier dans un dépôt [restic](https://restic.net)
+joint en SFTP. restic découpe les fichiers en blocs, ne transfère que les blocs nouveaux, et
+chiffre tout avec le mot de passe du dépôt. Les dossiers qui contiennent des bases ouvertes sont
+sauvegardés pendant que leur stack est arrêtée (par l'API d'orchestrator-cli), chacun dans son
+propre snapshot, puis la stack est relancée. Rien n'est écrit sur le disque local.
+
+Une sauvegarde se lance avec `GET /run` ; `GET /last` donne le résultat de la dernière exécution,
+et `GET /stats` l'historique des 30 dernières (JSON, format décrit dans
+`docs/superpowers/specs/2026-10-29-stats-design.md`). Depuis la 3.0.0, `sourceBytes` compte les
+octets lus par restic et `archiveBytes` les octets réellement envoyés au dépôt. L'historique est
+conservé dans `<config>.stats.json`, à côté du fichier de configuration.
 
 ## Configuration
 
@@ -15,9 +18,10 @@ Variables d'environnement :
 
 - `CONFIG_FILE_PATH` : chemin du fichier YAML de configuration (défaut `./data/config.yaml`).
 - `SERVER_PORT` : port HTTP (défaut `8080`).
-- `SSH_PRIVATE_KEY` : clé privée pour la copie SFTP.
-- `PGP_PUBLIC_KEY` : clé publique OpenPGP armurée qui chiffre les archives (obligatoire ; une clé
-  privée est refusée). Les `\n` littéraux d'une valeur sur une ligne sont acceptés.
+- `RESTIC_PASSWORD` : mot de passe du dépôt (obligatoire). À conserver aussi hors du homelab :
+  sans lui, le dépôt est illisible.
+- `SSH_PRIVATE_KEY` : clé privée SFTP (obligatoire). Les `\n` littéraux d'une valeur sur une
+  ligne sont acceptés.
 - `NTFY_SERVER`, `NTFY_TOPIC` : notifications ntfy.
 - `ORCHESTRATOR_URL` : API d'orchestrator-cli (5.2.0 ou plus), obligatoire si `stops` n'est pas
   vide. À joindre directement (`http://<IP de zephyr>:<port>`), pas par Traefik : arrêter Authelia
@@ -27,62 +31,97 @@ Variables d'environnement :
 Fichier YAML :
 
 ```yaml
-backupSrc: /backups
-fileName: backup-atlas.zip
-keepDuration: 7                       # jours ; le 1er du mois est gardé un an
-restorePath: ${ATLAS_DOCKER_DATA}     # recopié tel quel dans RESTORE.md
-exclude:                              # relatifs à backupSrc, jamais copiés
-  - ollama
-  - paperless/export
-stops:                                # copiés stack arrêtée, dans cet ordre, avant le reste
-  - path: immich/db
-    host: athena
-    stack: immich
-    notes: Les originaux sont sur le RAID d'atlas, hors archive.
-  - path: network/authelia
-    host: apollon
-    stack: network
-    service: authelia                 # optionnel : n'arrêter que ce service
-remoteDest:
+backupSrc: /backups                   # chemin absolu
+host: atlas                           # nom des snapshots : ne pas changer
+repository:
   sshHost: example.your-storagebox.de
   sshPort: 23
   sshUser: user
-  sshPath: ./backups
+  path: restic/atlas                  # relatif au dossier de connexion
+retention:                            # valeurs par défaut
+  daily: 7
+  monthly: 12
+restorePaths:                         # emplacement sur l'hôte de chaque dossier de backupSrc,
+  docker-data: ${ATLAS_DOCKER_DATA}   # recopié tel quel dans RESTORE.md
+  immich-originaux: /export/media/immich-originaux
+exclude:                              # relatifs à backupSrc, jamais sauvegardés
+  - docker-data/ollama
+  - docker-data/paperless/export
+stops:                                # sauvegardés stack arrêtée, dans cet ordre, avant le reste
+  - paths: [docker-data/immich/db]
+    host: athena
+    stack: immich
+    notes: Les originaux sont dans immich-originaux.
+  - paths: [docker-data/network/authelia]
+    host: apollon
+    stack: network
+    service: authelia                 # optionnel : n'arrêter que ce service
 ```
 
-Une stack arrêtée est relancée même si la copie échoue (3 essais). Si la relance échoue, elle est
-notée dans `pendingStarts` du fichier d'état, relancée au démarrage suivant d'autosaver et au
+Au démarrage, chaque dossier de premier niveau de `backupSrc` doit avoir une entrée dans
+`restorePaths`, et chaque chemin de `stops` doit exister.
+
+## Déroulement
+
+1. Relance des stacks restées arrêtées par une sauvegarde interrompue.
+2. Création du dépôt s'il n'existe pas, retrait des verrous périmés. Un dépôt injoignable arrête
+   la sauvegarde avant tout arrêt de stack.
+3. Pour chaque entrée de `stops` : arrêt, snapshot de ses `paths`, relance.
+4. Snapshot du reste de `backupSrc`, sans arrêt.
+5. Snapshot de `RESTORE.md` (étiquette `restore-doc`).
+6. `restic forget` selon `retention`. Le dimanche, `restic prune` puis `restic check` sur un
+   douzième des données (un autre chaque semaine).
+
+Tous les snapshots d'une nuit portent l'étiquette `run-<AAAA-MM-JJ-HHMM>`. Un snapshot raté
+n'arrête pas les suivants ; la sauvegarde finit alors en échec. Des fichiers illisibles donnent un
+snapshot incomplet et une alerte.
+
+Une stack arrêtée est relancée même si le snapshot échoue (3 essais). Si la relance échoue, elle
+est notée dans `pendingStarts` du fichier d'état, relancée au démarrage suivant d'autosaver et au
 début de la sauvegarde suivante, et une alerte ntfy donne la commande à lancer. Un arrêt raté ne
-bloque pas la sauvegarde : le dossier est copié à chaud et la sauvegarde est notée « réussie avec
-alertes » (champ `warnings` de `/stats`). Les stacks `orchestrator` et `backup` ne peuvent pas
-être arrêtées.
+bloque pas la sauvegarde : le dossier est sauvegardé à chaud et la sauvegarde est notée « réussie
+avec alertes » (champ `warnings` de `/stats`). Les stacks `orchestrator` et `backup` ne peuvent
+pas être arrêtées.
 
 Une stack arrêtée à la main avant la sauvegarde est relancée par elle. Un `service` absent de la
 stack n'arrête rien et ne produit pas d'erreur : vérifier les noms après chaque changement.
 
+La rétention s'applique par groupe d'hôte et de chemins. Une entrée retirée de `stops` garde ses
+derniers snapshots ; pour les supprimer (vérifier d'abord avec `--dry-run`) :
+
+```sh
+restic forget --prune $(restic snapshots --host atlas --path /backups/<chemin> --json | jq -r '.[].short_id')
+```
+
 ## Restauration
 
-Chaque archive contient à sa racine un `RESTORE.md` : date, commandes pour déchiffrer, version
-des compose à reprendre, et pour chaque dossier de `stops` les commandes d'arrêt, de copie, de
-`chown` et de relance.
+Depuis n'importe quelle machine, avec restic 0.17 ou plus récent, l'accès SFTP à la storage box et
+le mot de passe du dépôt :
 
-Avec la clé privée correspondante (hors du homelab) :
+```sh
+export RESTIC_REPOSITORY=sftp://user@example.your-storagebox.de:23/restic/atlas
+export RESTIC_PASSWORD=…
+restic dump latest --tag restore-doc /RESTORE.md
+```
+
+Chaque `RESTORE.md` donne, pour chaque snapshot de sa nuit, la commande exacte qui le restaure à
+sa place sur l'hôte, entre l'arrêt et la relance de la stack concernée. restic restaure aussi
+propriétaires et droits quand il tourne en root.
+
+Les archives zip d'avant la 3.0.0 (dossier `./backups` de la storage box) restent en place et se
+déchiffrent avec la clé privée PGP :
 
 ```sh
 gpg --import autosaver-private.asc   # une fois par machine
 gpg --output backup-atlas.zip --decrypt backup-atlas.zip.gpg
-unzip backup-atlas.zip -d restore/
 ```
-
-Les archives d'avant la 1.3.0 se déchiffrent avec la même commande `gpg --decrypt` et le mot de
-passe reçu par mail.
 
 ## Développement
 
 ```sh
 task start      # build + lancement avec /mnt/dev/autosaver/.env
-task test
+task test       # le test d'intégration du paquet restic demande restic dans le PATH
 ```
 
-Les tests tournent sur chaque PR vers `main`. L'image `mgarnier11/go-autosaver` est publiée en
+Les tests tournent sur chaque PR vers `main`. L'image `mgarnier11/autosaver` est publiée en
 poussant un tag `vX.Y.Z` sur un commit de `main` (image taguée `X.Y.Z` et `latest`).

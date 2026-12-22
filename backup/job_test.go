@@ -1,209 +1,251 @@
 package backup
 
 import (
-	"archive/zip"
-	"bytes"
 	"errors"
-	"io"
-	"os"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/ProtonMail/gopenpgp/v3/crypto"
 	"mgarnier11.fr/go/autosaver/config"
+	"mgarnier11.fr/go/autosaver/restic"
 	"mgarnier11.fr/go/autosaver/stats"
 )
 
-// fakeStacks remplace orchestrator-cli : il note les appels et échoue sur demande.
-type fakeStacks struct {
-	events []string
-	fail   map[string]error // clé : "<stack> <action>"
-	alerts []string         // notifications ntfy envoyées
+// fake remplace orchestrator-cli et restic : il note les appels dans l'ordre et échoue sur demande.
+type fake struct {
+	events  []string
+	fail    map[string]error // clé : l'événement, ex. "immich stop" ou "backup /backups/s3"
+	alerts  []string         // notifications ntfy envoyées
+	backups []fakeBackup
+	docs    map[string]string // fichiers enregistrés par BackupFile
+	n       int
 }
 
-func (f *fakeStacks) action(target config.StopConfig, action string) error {
-	f.events = append(f.events, target.Stack+" "+action)
-	return f.fail[target.Stack+" "+action]
+type fakeBackup struct{ paths, excludes, tags []string }
+
+func (f *fake) event(e string) error {
+	f.events = append(f.events, e)
+	return f.fail[e]
 }
 
-// copied note le début d'une copie dans events ; plusieurs lectures d'affilée comptent pour une.
-func (f *fakeStacks) copied(int64) {
-	if len(f.events) == 0 || f.events[len(f.events)-1] != "copy" {
-		f.events = append(f.events, "copy")
+func (f *fake) action(target config.StopConfig, action string) error {
+	return f.event(target.Stack + " " + action)
+}
+
+func (f *fake) Prepare() error { return f.event("prepare") }
+
+func (f *fake) Backup(paths, excludes, tags []string, progress func(float64)) (restic.Summary, error) {
+	f.backups = append(f.backups, fakeBackup{paths, excludes, tags})
+	err := f.event("backup " + strings.Join(paths, " "))
+	if err != nil && !errors.Is(err, restic.ErrIncomplete) {
+		return restic.Summary{}, err
 	}
+	progress(100)
+	f.n++
+	return restic.Summary{SnapshotID: fmt.Sprintf("%08d%s", f.n, strings.Repeat("f", 56)), TotalFilesProcessed: 2, TotalBytesProcessed: 100, DataAddedPacked: 10}, err
 }
 
-func writeTree(t *testing.T, root string, files map[string]string) {
-	t.Helper()
-	for name, content := range files {
-		path := filepath.Join(root, name)
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
+func (f *fake) BackupFile(name string, content []byte, tags []string) (restic.Summary, error) {
+	if f.docs == nil {
+		f.docs = map[string]string{}
 	}
+	f.docs[name] = string(content)
+	return restic.Summary{SnapshotID: "doc"}, f.event("file " + name + " " + strings.Join(tags, ","))
 }
 
-// runJob fait tourner fill comme une sauvegarde, puis rend le zip déchiffré : nom -> contenu,
-// et les noms de fichiers dans l'ordre de l'archive. Les notifications ntfy vont dans stacks.alerts.
-func runJob(t *testing.T, cfg *config.AppConfigFile, stacks *fakeStacks) (*job, map[string]string, []string, error) {
+func (f *fake) Forget(daily, monthly int) error {
+	return f.event(fmt.Sprintf("forget %d %d", daily, monthly))
+}
+func (f *fake) Prune() error              { return f.event("prune") }
+func (f *fake) Check(subset string) error { return f.event("check " + subset) }
+
+// monday et sunday sont des débuts de sauvegarde (heure de Paris : 02:30).
+var (
+	monday = time.Date(2026, 12, 21, 1, 30, 0, 0, time.UTC)
+	sunday = time.Date(2026, 12, 27, 1, 30, 0, 0, time.UTC)
+)
+
+func runJob(t *testing.T, cfg *config.AppConfigFile, f *fake, startedAt time.Time) (*job, error) {
 	t.Helper()
 	delay, notify := startRetryDelay, sendNotification
 	t.Cleanup(func() { startRetryDelay, sendNotification = delay, notify })
 	startRetryDelay = 0
 	sendNotification = func(title, message, _ string) error {
-		stacks.alerts = append(stacks.alerts, title+"\n"+message)
+		f.alerts = append(f.alerts, title+"\n"+message)
 		return nil
 	}
 
-	privateKey, err := crypto.PGP().KeyGeneration().AddUserId("test", "test@example.com").New().GenerateKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	publicKey, _ := privateKey.ToPublic()
-
 	rec := stats.Open(filepath.Join(t.TempDir(), "stats.json"), time.Now)
 	rec.Start()
-	j := &job{cfg: cfg, stack: stacks.action, rec: rec, sum: &summary{StartedAt: time.Date(2026, 12, 21, 1, 0, 0, 0, time.UTC)}}
-
-	var out bytes.Buffer
-	_, fillErr := writeArchive(&out, publicKey, stacks.copied, j.fill)
-	if fillErr != nil {
-		return j, nil, nil, fillErr
-	}
-
-	dec, _ := crypto.PGP().Decryption().DecryptionKey(privateKey).New()
-	decrypted, err := dec.Decrypt(out.Bytes(), crypto.Auto)
-	if err != nil {
-		t.Fatal(err)
-	}
-	zr, err := zip.NewReader(bytes.NewReader(decrypted.Bytes()), int64(len(decrypted.Bytes())))
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, order := map[string]string{}, []string{}
-	for _, f := range zr.File {
-		if f.FileInfo().IsDir() {
-			continue
-		}
-		if _, dup := got[f.Name]; dup {
-			t.Errorf("%s archivé deux fois", f.Name)
-		}
-		rc, _ := f.Open()
-		content, _ := io.ReadAll(rc)
-		rc.Close()
-		got[f.Name] = string(content)
-		order = append(order, f.Name)
-	}
-	return j, got, order, nil
+	j := &job{cfg: cfg, stack: f.action, repo: f, rec: rec, sum: &summary{StartedAt: startedAt}}
+	return j, j.run()
 }
 
-func testConfig(t *testing.T) *config.AppConfigFile {
-	src := t.TempDir()
-	writeTree(t, src, map[string]string{
-		"immich/db/pg_data":        "base immich",
-		"immich/upload/photo.jpg":  "photo",
-		"paperless/db/ibdata":      "base paperless",
-		"paperless/export/old.zip": "ancien export",
-		"ollama/model.bin":         "modèle",
-		"mealie.db":                "mealie",
-	})
+func testConfig() *config.AppConfigFile {
 	return &config.AppConfigFile{
-		FileName:    "backup-atlas.zip",
-		BackupSrc:   src,
-		RestorePath: "${ATLAS_DOCKER_DATA}",
-		Exclude:     []string{"ollama", "paperless/export"},
+		BackupSrc:    "/backups",
+		Host:         "atlas",
+		Repository:   &config.RepositoryConfig{SSHHost: "box", SSHPort: 23, SSHUser: "u1", Path: "restic/atlas"},
+		Retention:    config.RetentionConfig{Daily: 7, Monthly: 12},
+		RestorePaths: map[string]string{"docker-data": "${ATLAS_DOCKER_DATA}", "s3": "/export/s3"},
+		Exclude:      []string{"docker-data/ollama", "docker-data/paperless/export"},
 		Stops: []config.StopConfig{
-			{Path: "immich/db", Host: "athena", Stack: "immich", Notes: "Originaux sur le RAID."},
-			{Path: "paperless", Host: "athena", Stack: "paperless", Service: "db"},
+			{Paths: []string{"docker-data/immich/db"}, Host: "athena", Stack: "immich", Notes: "Originaux sur le RAID."},
+			{Paths: []string{"docker-data/paperless"}, Host: "athena", Stack: "paperless", Service: "db"},
+			{Paths: []string{"docker-data/seaweedfs", "s3"}, Host: "atlas", Stack: "storage"},
 		},
 	}
 }
 
-func TestJobCopiesStoppedFoldersBetweenStopAndStart(t *testing.T) {
-	stacks := &fakeStacks{}
-	j, got, order, err := runJob(t, testConfig(t), stacks)
+func TestJobBacksUpStoppedFoldersBetweenStopAndStart(t *testing.T) {
+	f := &fake{}
+	j, err := runJob(t, testConfig(), f, monday)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	wantEvents := []string{"immich stop", "copy", "immich start", "paperless stop", "copy", "paperless start", "copy"}
-	if !slices.Equal(stacks.events, wantEvents) {
-		t.Errorf("déroulement %v, attendu %v", stacks.events, wantEvents)
+	want := []string{
+		"prepare",
+		"immich stop", "backup /backups/docker-data/immich/db", "immich start",
+		"paperless stop", "backup /backups/docker-data/paperless", "paperless start",
+		"storage stop", "backup /backups/docker-data/seaweedfs /backups/s3", "storage start",
+		"backup /backups",
+		"file RESTORE.md run-2026-12-21-0230,restore-doc",
+		"forget 7 12",
 	}
-	for _, name := range []string{"immich/db/pg_data", "immich/upload/photo.jpg", "paperless/db/ibdata", "mealie.db", "RESTORE.md"} {
-		if _, ok := got[name]; !ok {
-			t.Errorf("%s absent de l'archive", name)
+	if !slices.Equal(f.events, want) {
+		t.Errorf("déroulement :\n%v\nattendu :\n%v", f.events, want)
+	}
+
+	rest := f.backups[len(f.backups)-1]
+	for _, e := range []string{"/backups/docker-data/ollama", "/backups/docker-data/immich/db", "/backups/docker-data/paperless", "/backups/s3"} {
+		if !slices.Contains(rest.excludes, e) {
+			t.Errorf("le reste n'exclut pas %s : %v", e, rest.excludes)
 		}
 	}
-	for _, name := range []string{"ollama/model.bin", "paperless/export/old.zip"} {
-		if _, ok := got[name]; ok {
-			t.Errorf("%s est exclu mais archivé", name)
-		}
+	if !slices.Equal(rest.tags, []string{"run-2026-12-21-0230", "reste"}) || !slices.Equal(f.backups[0].tags, []string{"run-2026-12-21-0230", "stop"}) {
+		t.Errorf("étiquettes : %v / %v", f.backups[0].tags, rest.tags)
 	}
-	if order[len(order)-1] != "RESTORE.md" {
-		t.Errorf("RESTORE.md doit être le dernier fichier : %v", order)
+	if !slices.Contains(f.backups[1].excludes, "/backups/docker-data/paperless/export") {
+		t.Errorf("exclusions de paperless : %v", f.backups[1].excludes)
+	}
+
+	if j.sum.Snapshots != 4 || j.sum.SentBytes != 40 || j.sum.SourceBytes != 400 || j.sum.Files != 8 {
+		t.Errorf("résumé : %+v", j.sum)
 	}
 	if len(j.sum.Warnings) != 0 || len(j.rec.PendingStarts()) != 0 {
 		t.Errorf("alertes %v, stacks à relancer %v", j.sum.Warnings, j.rec.PendingStarts())
 	}
 
-	doc := got["RESTORE.md"]
+	doc := f.docs["RESTORE.md"]
 	for _, want := range []string{
-		"# Restauration de backup-atlas",
-		"Sauvegarde du 21/12/2026 02:00 (heure de Paris)",
-		"soit `${ATLAS_DOCKER_DATA}` sur l'hôte",
-		"gpg --output backup-atlas.zip --decrypt backup-atlas.zip.gpg",
-		`rev-list -1 --before="2026-12-21T01:00:00Z" main`,
-		"### immich/db — stack immich (athena)",
+		"# Restauration de atlas",
+		"Sauvegarde du 21/12/2026 02:30 (heure de Paris)",
+		"export RESTIC_REPOSITORY=sftp://u1@box:23/restic/atlas",
+		"restic snapshots --tag run-2026-12-21-0230",
+		`rev-list -1 --before="2026-12-21T01:30:00Z" main`,
+		"### docker-data/immich/db — stack immich (athena)",
 		"orchestrator-cli immich athena stop\n",
-		"rsync -a --delete restore/immich/db/ ${ATLAS_DOCKER_DATA}/immich/db/",
-		"sudo chown -R ",
+		"restic restore 00000001:/backups/docker-data/immich/db --target ${ATLAS_DOCKER_DATA}/immich/db --delete\n",
 		"Originaux sur le RAID.",
-		"### paperless — service db de la stack paperless (athena)",
+		"### docker-data/paperless — service db de la stack paperless (athena)",
 		"orchestrator-cli paperless athena stop --service db",
-		"rsync -a --delete --exclude /export restore/paperless/ ${ATLAS_DOCKER_DATA}/paperless/",
-		"- `ollama`",
+		"restic restore 00000002:/backups/docker-data/paperless --target ${ATLAS_DOCKER_DATA}/paperless --delete --exclude /export\n",
+		"restic restore 00000003:/backups/s3 --target /export/s3 --delete\n",
+		"restic restore 00000004:/backups/docker-data --target ${ATLAS_DOCKER_DATA}\n",
+		"restic restore 00000004:/backups/s3 --target /export/s3\n",
+		"- `docker-data/ollama`",
 	} {
 		if !strings.Contains(doc, want) {
 			t.Errorf("RESTORE.md sans %q :\n%s", want, doc)
 		}
 	}
-	if strings.Contains(doc, "Copie à chaud") || strings.Contains(doc, "Alertes") {
+	if strings.Contains(doc, "⚠️") || strings.Contains(doc, "Alertes") {
 		t.Errorf("RESTORE.md signale une alerte sans raison :\n%s", doc)
 	}
 }
 
-func TestJobStopFailureCopiesHotAndStillStarts(t *testing.T) {
-	stacks := &fakeStacks{fail: map[string]error{"immich stop": errors.New("no such host")}}
-	j, got, _, err := runJob(t, testConfig(t), stacks)
+func TestJobPrunesAndChecksOnSunday(t *testing.T) {
+	f := &fake{}
+	if _, err := runJob(t, testConfig(), f, sunday); err != nil {
+		t.Fatal(err)
+	}
+	// Semaine ISO 52 : 52 % 12 + 1 = 5.
+	if got := f.events[len(f.events)-3:]; !slices.Equal(got, []string{"forget 7 12", "prune", "check 5/12"}) {
+		t.Errorf("fin du dimanche : %v", got)
+	}
+
+	f = &fake{fail: map[string]error{"check 5/12": errors.New("pack abîmé")}}
+	_, err := runJob(t, testConfig(), f, sunday)
+	if se := (*stepError)(nil); !errors.As(err, &se) || se.step != "check" {
+		t.Errorf("erreur : %v", err)
+	}
+	if len(f.alerts) != 1 || !strings.Contains(f.alerts[0], "Dépôt restic de atlas à vérifier") {
+		t.Errorf("alertes : %v", f.alerts)
+	}
+}
+
+func TestJobUnreachableRepositoryStopsNothing(t *testing.T) {
+	f := &fake{fail: map[string]error{"prepare": errors.New("connection refused")}}
+	_, err := runJob(t, testConfig(), f, monday)
+	if se := (*stepError)(nil); !errors.As(err, &se) || se.step != "prepare" {
+		t.Errorf("erreur : %v", err)
+	}
+	if !slices.Equal(f.events, []string{"prepare"}) {
+		t.Errorf("rien ne doit être arrêté si le dépôt est injoignable : %v", f.events)
+	}
+}
+
+func TestJobStopFailureBacksUpHotAndStillStarts(t *testing.T) {
+	f := &fake{fail: map[string]error{"immich stop": errors.New("no such host")}}
+	j, err := runJob(t, testConfig(), f, monday)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(stacks.events, "immich start") {
-		t.Errorf("immich doit être relancé même après un arrêt raté : %v", stacks.events)
+	if !slices.Contains(f.events, "immich start") {
+		t.Errorf("immich doit être relancé même après un arrêt raté : %v", f.events)
 	}
-	if len(j.sum.Warnings) != 1 || !strings.Contains(j.sum.Warnings[0], "copie à chaud") {
+	if len(j.sum.Warnings) != 1 || !strings.Contains(j.sum.Warnings[0], "sauvegarde à chaud") {
 		t.Errorf("alertes : %v", j.sum.Warnings)
 	}
-	if !strings.Contains(got["RESTORE.md"], "⚠️ Copie à chaud : l'arrêt a échoué") {
-		t.Errorf("RESTORE.md ne signale pas la copie à chaud :\n%s", got["RESTORE.md"])
+	if !strings.Contains(f.docs["RESTORE.md"], "⚠️ Sauvegarde à chaud : l'arrêt a échoué") {
+		t.Errorf("RESTORE.md ne signale pas la sauvegarde à chaud :\n%s", f.docs["RESTORE.md"])
+	}
+}
+
+func TestJobBackupFailureContinuesAndStillStarts(t *testing.T) {
+	f := &fake{fail: map[string]error{"backup /backups/docker-data/immich/db": errors.New("broken pipe")}}
+	j, err := runJob(t, testConfig(), f, monday)
+	if err == nil || !strings.Contains(err.Error(), "immich (athena) : broken pipe") {
+		t.Fatalf("erreur : %v", err)
+	}
+	if se := (*stepError)(nil); errors.As(err, &se) {
+		t.Errorf("un snapshot raté n'est pas l'échec d'une étape : %v", se.step)
+	}
+	if !slices.Contains(f.events, "immich start") || !slices.Contains(f.events, "backup /backups") || !slices.Contains(f.events, "forget 7 12") {
+		t.Errorf("la sauvegarde doit continuer : %v", f.events)
+	}
+	if len(j.rec.PendingStarts()) != 0 {
+		t.Errorf("stack laissée à relancer : %v", j.rec.PendingStarts())
+	}
+	doc := f.docs["RESTORE.md"]
+	if !strings.Contains(doc, "⚠️ Snapshot raté cette nuit (broken pipe)") ||
+		!strings.Contains(doc, "restic restore <snapshot>:/backups/docker-data/immich/db") {
+		t.Errorf("RESTORE.md ne signale pas le snapshot raté :\n%s", doc)
 	}
 }
 
 func TestJobStartFailureKeepsStackPendingAndAlerts(t *testing.T) {
-	stacks := &fakeStacks{fail: map[string]error{"immich start": errors.New("timeout")}}
-	j, _, _, err := runJob(t, testConfig(t), stacks)
+	f := &fake{fail: map[string]error{"immich start": errors.New("timeout")}}
+	j, err := runJob(t, testConfig(), f, monday)
 	if err != nil {
 		t.Fatal(err)
 	}
 	starts := 0
-	for _, e := range stacks.events {
+	for _, e := range f.events {
 		if e == "immich start" {
 			starts++
 		}
@@ -214,33 +256,31 @@ func TestJobStartFailureKeepsStackPendingAndAlerts(t *testing.T) {
 	if pending := j.rec.PendingStarts(); len(pending) != 1 || pending[0].Stack != "immich" {
 		t.Errorf("stacks à relancer : %v", pending)
 	}
-	if len(stacks.alerts) != 1 || !strings.Contains(stacks.alerts[0], "orchestrator-cli immich athena start") {
-		t.Errorf("alertes ntfy : %v", stacks.alerts)
+	if len(f.alerts) != 1 || !strings.Contains(f.alerts[0], "orchestrator-cli immich athena start") {
+		t.Errorf("alertes ntfy : %v", f.alerts)
 	}
 	if len(j.sum.Warnings) != 1 || !strings.Contains(j.sum.Warnings[0], "relance impossible") {
 		t.Errorf("alertes : %v", j.sum.Warnings)
 	}
 
 	// La sauvegarde suivante (ou le démarrage) relance la stack restée arrêtée.
-	stacks.fail = nil
-	restartPending(stacks.action, j.rec, nil)
+	f.fail = nil
+	restartPending(f.action, j.rec, nil)
 	if len(j.rec.PendingStarts()) != 0 {
 		t.Errorf("stack toujours à relancer : %v", j.rec.PendingStarts())
 	}
 }
 
-func TestJobCopyFailureStillStarts(t *testing.T) {
-	cfg := testConfig(t)
-	cfg.Stops[0].Path = "missing"
-	stacks := &fakeStacks{}
-	j, _, _, err := runJob(t, cfg, stacks)
-	if err == nil {
-		t.Fatal("un dossier de stops absent doit faire échouer la sauvegarde")
+func TestJobIncompleteSnapshotIsAWarning(t *testing.T) {
+	f := &fake{fail: map[string]error{"backup /backups": fmt.Errorf("%w: permission denied", restic.ErrIncomplete)}}
+	j, err := runJob(t, testConfig(), f, monday)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !slices.Equal(stacks.events, []string{"immich stop", "immich start"}) {
-		t.Errorf("déroulement : %v", stacks.events)
+	if len(j.sum.Warnings) != 1 || !strings.Contains(j.sum.Warnings[0], "/backups : fichiers illisibles") {
+		t.Errorf("alertes : %v", j.sum.Warnings)
 	}
-	if len(j.rec.PendingStarts()) != 0 {
-		t.Errorf("stack laissée à relancer : %v", j.rec.PendingStarts())
+	if !strings.Contains(f.docs["RESTORE.md"], "restic restore 00000004:/backups/docker-data") {
+		t.Errorf("le snapshot incomplet doit être cité :\n%s", f.docs["RESTORE.md"])
 	}
 }

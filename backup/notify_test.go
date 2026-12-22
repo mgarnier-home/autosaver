@@ -2,6 +2,7 @@ package backup
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -9,28 +10,36 @@ import (
 
 func TestNotification(t *testing.T) {
 	sum := &summary{
-		StartedAt:    time.Date(2026, 12, 19, 1, 0, 0, 0, time.UTC),
-		Duration:     72*time.Minute + 400*time.Millisecond,
-		SourceBytes:  20 << 30,
-		ArchiveBytes: 18<<30 + 400<<20,
-		Files:        1234,
+		StartedAt:   time.Date(2026, 12, 19, 1, 0, 0, 0, time.UTC),
+		Duration:    12*time.Minute + 400*time.Millisecond,
+		SourceBytes: 20 << 30,
+		SentBytes:   300 << 20,
+		Files:       1234,
+		Snapshots:   15,
 	}
 
-	title, message, _ := notification("backup-atlas.zip", sum, nil)
-	if title != "Sauvegarde backup-atlas réussie" {
-		t.Errorf("titre : %q", title)
+	title, message, tags := notification("atlas", sum, nil)
+	if title != "Sauvegarde atlas réussie" || tags != "white_check_mark" {
+		t.Errorf("titre : %q %q", title, tags)
 	}
-	want := "Taille : 18,4 Go (source 20,0 Go)\nDurée : 1h12m0s\nFichiers : 1234\n19/12/2026 02:00"
+	want := "Envoyé : 300,0 Mo (lu 20,0 Go)\nDurée : 12m0s\nFichiers : 1234, snapshots : 15\n19/12/2026 02:00"
 	if message != want {
 		t.Errorf("message :\n%s\nattendu :\n%s", message, want)
 	}
 
-	sum.Step, sum.Percent = "upload", 43.7
-	title, message, _ = notification("backup-atlas.zip", sum, errors.New("connection lost"))
-	if title != "Sauvegarde backup-atlas échouée" {
+	sum.Warnings = []string{"immich (athena) : arrêt impossible, sauvegarde à chaud : timeout"}
+	title, message, tags = notification("atlas", sum, nil)
+	if title != "Sauvegarde atlas réussie avec alertes" || tags != "warning" ||
+		!strings.HasSuffix(message, "\n⚠️ immich (athena) : arrêt impossible, sauvegarde à chaud : timeout\n19/12/2026 02:00") {
+		t.Errorf("succès avec alertes : %q %q\n%s", title, tags, message)
+	}
+
+	sum.Warnings = nil
+	title, message, _ = notification("atlas", sum, &stepError{step: "prepare", err: errors.New("connection refused")})
+	if title != "Sauvegarde atlas échouée" {
 		t.Errorf("titre : %q", title)
 	}
-	for _, part := range []string{"Raison : connection lost", "Échec à 43 % (envoi)", "Taille : 20,0 Go", "Durée : 1h12m0s"} {
+	for _, part := range []string{"Raison : connection refused", "Étape : accès au dépôt", "Durée : 12m0s"} {
 		if !strings.Contains(message, part) {
 			t.Errorf("message sans %q :\n%s", part, message)
 		}
@@ -39,16 +48,9 @@ func TestNotification(t *testing.T) {
 		t.Errorf("la date doit être la dernière ligne :\n%s", message)
 	}
 
-	sum.Warnings = []string{"immich (athena) : arrêt impossible, copie à chaud : timeout"}
-	title, message, tags := notification("backup-atlas.zip", &summary{StartedAt: sum.StartedAt, Warnings: sum.Warnings}, nil)
-	if title != "Sauvegarde backup-atlas réussie avec alertes" || tags != "warning" ||
-		!strings.HasSuffix(message, "\n⚠️ immich (athena) : arrêt impossible, copie à chaud : timeout\n19/12/2026 02:00") {
-		t.Errorf("succès avec alertes : %q %q\n%s", title, tags, message)
-	}
-
-	sum.Step, sum.Warnings = "", nil
-	if _, message, _ = notification("backup-atlas.zip", sum, errors.New("ssh")); !strings.Contains(message, "Échec avant le début de l'envoi") {
-		t.Errorf("échec avant l'envoi mal décrit :\n%s", message)
+	// Un snapshot raté n'est pas une étape : pas de ligne « Étape ».
+	if _, message, _ = notification("atlas", sum, fmt.Errorf("immich (athena) : broken pipe")); strings.Contains(message, "Étape") {
+		t.Errorf("étape inventée :\n%s", message)
 	}
 }
 
