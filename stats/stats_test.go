@@ -190,8 +190,8 @@ func TestPendingStartsSurviveRestart(t *testing.T) {
 	c := newClock()
 	path := statePath(t)
 	s := Open(path, c.now)
-	immich := config.StopConfig{Path: "immich/db", Host: "athena", Stack: "immich"}
-	authelia := config.StopConfig{Path: "network/authelia", Host: "apollon", Stack: "network", Service: "authelia"}
+	immich := config.StopConfig{Paths: []string{"docker-data/immich/db"}, Host: "athena", Stack: "immich"}
+	authelia := config.StopConfig{Paths: []string{"docker-data/network/authelia"}, Host: "apollon", Stack: "network", Service: "authelia"}
 
 	s.AddPendingStart(immich)
 	s.AddPendingStart(immich) // pas de doublon

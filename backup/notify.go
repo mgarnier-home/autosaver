@@ -1,8 +1,8 @@
 package backup
 
 import (
+	"errors"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"time"
 	_ "time/tzdata" // l'image peut ne pas avoir de base de fuseaux
@@ -10,43 +10,38 @@ import (
 
 var parisLocation, _ = time.LoadLocation("Europe/Paris")
 
-var stepNames = map[string]string{"upload": "envoi", "cleanup": "nettoyage"}
+var stepNames = map[string]string{
+	"prepare":    "accès au dépôt",
+	"restoreDoc": "RESTORE.md",
+	"forget":     "rétention",
+	"prune":      "nettoyage du dépôt",
+	"check":      "vérification du dépôt",
+}
 
 // notification construit le message ntfy d'une sauvegarde ; la date vient en dernier, pas dans le titre.
-func notification(fileName string, sum *summary, err error) (title, message, tags string) {
-	name := strings.TrimSuffix(fileName, filepath.Ext(fileName))
-	duration := sum.Duration.Round(time.Second).String()
+func notification(host string, sum *summary, err error) (title, message, tags string) {
 	date := sum.StartedAt.In(parisLocation).Format("02/01/2006 15:04")
-	var warnings []string
-	for _, w := range sum.Warnings {
-		warnings = append(warnings, "⚠️ "+w)
-	}
-
-	if err == nil {
-		lines := []string{
-			"Taille : " + formatBytes(sum.ArchiveBytes) + " (source " + formatBytes(sum.SourceBytes) + ")",
-			"Durée : " + duration,
-			fmt.Sprintf("Fichiers : %d", sum.Files),
-		}
-		lines = append(append(lines, warnings...), date)
-		if len(warnings) > 0 {
-			return "Sauvegarde " + name + " réussie avec alertes", strings.Join(lines, "\n"), "warning"
-		}
-		return "Sauvegarde " + name + " réussie", strings.Join(lines, "\n"), "white_check_mark"
-	}
-
-	failedAt := "Échec avant le début de l'envoi"
-	if step, ok := stepNames[sum.Step]; ok {
-		failedAt = fmt.Sprintf("Échec à %d %% (%s)", int(sum.Percent), step)
-	}
 	lines := []string{
-		"Raison : " + err.Error(),
-		failedAt,
-		"Taille : " + formatBytes(sum.SourceBytes),
-		"Durée : " + duration,
+		"Envoyé : " + formatBytes(sum.SentBytes) + " (lu " + formatBytes(sum.SourceBytes) + ")",
+		"Durée : " + sum.Duration.Round(time.Second).String(),
 	}
-	lines = append(append(lines, warnings...), date)
-	return "Sauvegarde " + name + " échouée", strings.Join(lines, "\n"), "x"
+	if err == nil {
+		lines = append(lines, fmt.Sprintf("Fichiers : %d, snapshots : %d", sum.Files, sum.Snapshots))
+		title, tags = "Sauvegarde "+host+" réussie", "white_check_mark"
+		if len(sum.Warnings) > 0 {
+			title, tags = title+" avec alertes", "warning"
+		}
+	} else {
+		lines = append([]string{"Raison : " + err.Error()}, lines...)
+		if se := (*stepError)(nil); errors.As(err, &se) {
+			lines = append(lines, "Étape : "+stepNames[se.step])
+		}
+		title, tags = "Sauvegarde "+host+" échouée", "x"
+	}
+	for _, w := range sum.Warnings {
+		lines = append(lines, "⚠️ "+w)
+	}
+	return title, strings.Join(append(lines, date), "\n"), tags
 }
 
 func formatBytes(n int64) string {

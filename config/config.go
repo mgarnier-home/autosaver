@@ -4,35 +4,36 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
-
-	"github.com/ProtonMail/gopenpgp/v3/crypto"
 
 	"github.com/mgarnier-home/utils/common"
 )
 
 type AppConfigFile struct {
-	KeepAliveUrl string            `yaml:"keepAliveUrl"`
-	FileName     string            `yaml:"fileName"`
-	BackupSrc    string            `yaml:"backupSrc"`
-	RemoteDest   *RemoteDestConfig `yaml:"remoteDest"`
-	KeepDuration int               `yaml:"keepDuration"` // in days
-	// RestorePath est recopié tel quel dans RESTORE.md : l'emplacement de BackupSrc sur l'hôte.
-	RestorePath string       `yaml:"restorePath"`
-	Exclude     []string     `yaml:"exclude"`
-	Stops       []StopConfig `yaml:"stops"`
+	KeepAliveUrl string `yaml:"keepAliveUrl"`
+	BackupSrc    string `yaml:"backupSrc"`
+	// Host nomme les snapshots (--host) : la rétention se fait par hôte, il ne doit pas changer.
+	Host       string            `yaml:"host"`
+	Repository *RepositoryConfig `yaml:"repository"`
+	Retention  RetentionConfig   `yaml:"retention"`
+	// RestorePaths donne, pour chaque dossier de premier niveau de BackupSrc, son emplacement sur
+	// l'hôte. Recopié tel quel dans RESTORE.md, variables comprises.
+	RestorePaths map[string]string `yaml:"restorePaths"`
+	Exclude      []string          `yaml:"exclude"`
+	Stops        []StopConfig      `yaml:"stops"`
 }
 
-// StopConfig est un dossier copié pendant que sa stack (ou un seul de ses services) est arrêtée.
+// StopConfig : des dossiers sauvegardés pendant que leur stack (ou un seul de ses services) est
+// arrêtée, dans un même snapshot.
 type StopConfig struct {
-	Path    string `yaml:"path" json:"path"`
-	Host    string `yaml:"host" json:"host"`
-	Stack   string `yaml:"stack" json:"stack"`
-	Service string `yaml:"service" json:"service,omitempty"`
-	Notes   string `yaml:"notes" json:"-"`
+	Paths   []string `yaml:"paths" json:"paths"`
+	Host    string   `yaml:"host" json:"host"`
+	Stack   string   `yaml:"stack" json:"stack"`
+	Service string   `yaml:"service" json:"service,omitempty"`
+	Notes   string   `yaml:"notes" json:"-"`
 }
 
 // Label nomme la cible pour les logs, alertes et RESTORE.md : « immich (athena) ».
@@ -43,16 +44,27 @@ func (s StopConfig) Label() string {
 	return fmt.Sprintf("%s (%s)", s.Stack, s.Host)
 }
 
-// SameTarget compare la stack visée, pas le dossier.
+// SameTarget compare la stack visée, pas les dossiers.
 func (s StopConfig) SameTarget(o StopConfig) bool {
 	return s.Host == o.Host && s.Stack == o.Stack && s.Service == o.Service
 }
 
-type RemoteDestConfig struct {
+// RepositoryConfig : dépôt restic joint en SFTP.
+type RepositoryConfig struct {
 	SSHHost string `yaml:"sshHost"`
 	SSHPort int    `yaml:"sshPort"`
 	SSHUser string `yaml:"sshUser"`
-	SSHPath string `yaml:"sshPath"`
+	Path    string `yaml:"path"` // relatif au dossier de connexion
+}
+
+// URL est l'adresse du dépôt pour restic ; un seul / avant Path le rend relatif au dossier de connexion.
+func (r RepositoryConfig) URL() string {
+	return fmt.Sprintf("sftp://%s@%s:%d/%s", r.SSHUser, r.SSHHost, r.SSHPort, r.Path)
+}
+
+type RetentionConfig struct {
+	Daily   int `yaml:"daily"`
+	Monthly int `yaml:"monthly"`
 }
 
 type AppEnvConfig struct {
@@ -60,7 +72,7 @@ type AppEnvConfig struct {
 	ConfigFilePath string
 	StatsFilePath  string
 	SSHPrivateKey  string
-	PublicKey      *crypto.Key
+	ResticPassword string
 	// OrchestratorURL : API d'orchestrator-cli, jointe directement (pas par Traefik).
 	OrchestratorURL string
 
@@ -74,6 +86,7 @@ func getAppEnvConfig() (appEnvConfig *AppEnvConfig) {
 		ServerPort:      common.GetEnv("SERVER_PORT", 8080),
 		ConfigFilePath:  common.GetEnv("CONFIG_FILE_PATH", "./data/config.yaml"),
 		SSHPrivateKey:   common.GetEnv("SSH_PRIVATE_KEY", ""),
+		ResticPassword:  common.GetEnv("RESTIC_PASSWORD", ""),
 		OrchestratorURL: strings.TrimSuffix(common.GetEnv("ORCHESTRATOR_URL", ""), "/"),
 	}
 
@@ -87,24 +100,14 @@ func getAppEnvConfig() (appEnvConfig *AppEnvConfig) {
 	appEnvConfig.StatsFilePath = strings.TrimSuffix(appEnvConfig.ConfigFilePath, filepath.Ext(appEnvConfig.ConfigFilePath)) + ".stats.json"
 
 	appConfig := appEnvConfig.AppConfig
-	if appConfig.FileName == "" || appConfig.BackupSrc == "" || appConfig.RemoteDest == nil {
-		log.Fatalf("Invalid config file %s: fileName, backupSrc and remoteDest are required", appEnvConfig.ConfigFilePath)
+	if appEnvConfig.ResticPassword == "" || appEnvConfig.SSHPrivateKey == "" {
+		log.Fatal("RESTIC_PASSWORD and SSH_PRIVATE_KEY are required")
 	}
-
 	if err := validate(appConfig, appEnvConfig.OrchestratorURL); err != nil {
 		log.Fatalf("Invalid config file %s: %v", appEnvConfig.ConfigFilePath, err)
 	}
-	if appConfig.RestorePath == "" {
-		appConfig.RestorePath = appConfig.BackupSrc
-	}
-
-	appEnvConfig.PublicKey, err = parsePublicKey(common.GetEnv("PGP_PUBLIC_KEY", ""))
-	if err != nil {
-		log.Fatalf("Invalid PGP_PUBLIC_KEY: %v", err)
-	}
-
-	if appEnvConfig.AppConfig.KeepDuration == 0 {
-		appEnvConfig.AppConfig.KeepDuration = 14 // jours
+	if err := checkSources(appConfig); err != nil {
+		log.Fatalf("Invalid config file %s: %v", appEnvConfig.ConfigFilePath, err)
 	}
 
 	return appEnvConfig
@@ -116,59 +119,85 @@ func Load() {
 	Config = getAppEnvConfig()
 }
 
-// parsePublicKey lit la clé publique armurée qui chiffre les archives. Une clé privée est refusée :
-// elle n'a rien à faire sur les serveurs sauvegardés.
-func parsePublicKey(armored string) (*crypto.Key, error) {
-	if armored == "" {
-		return nil, errors.New("missing")
-	}
-	// Une valeur d'env sur une ligne peut garder ses \n littéraux.
-	key, err := crypto.NewKeyFromArmored(strings.ReplaceAll(armored, `\n`, "\n"))
-	if err != nil {
-		return nil, err
-	}
-	if key.IsPrivate() {
-		return nil, errors.New("private key given, the public key is expected")
-	}
-	if !key.CanEncrypt(time.Now().Unix()) {
-		return nil, errors.New("key cannot encrypt (expired, revoked or without encryption subkey)")
-	}
-	return key, nil
-}
-
 // forbiddenStacks ne s'arrêtent jamais : sans orchestrator-cli ni autosaver, rien ne les relancerait.
 var forbiddenStacks = []string{"orchestrator", "backup"}
 
+// validate vérifie la config sans toucher au disque ; elle complète les valeurs par défaut.
 func validate(c *AppConfigFile, orchestratorURL string) error {
+	if c.Host == "" || !filepath.IsAbs(c.BackupSrc) {
+		return errors.New("host and an absolute backupSrc are required")
+	}
+	if r := c.Repository; r == nil || r.SSHHost == "" || r.SSHUser == "" || r.Path == "" {
+		return errors.New("repository.sshHost, sshUser and path are required")
+	}
+	if c.Repository.SSHPort == 0 {
+		c.Repository.SSHPort = 22
+	}
+	if c.Retention.Daily == 0 {
+		c.Retention.Daily = 7
+	}
+	if c.Retention.Monthly == 0 {
+		c.Retention.Monthly = 12
+	}
+	if c.Retention.Daily < 0 || c.Retention.Monthly < 0 {
+		return errors.New("retention values must be positive")
+	}
+
 	for _, p := range c.Exclude {
 		if err := checkRelPath(p); err != nil {
 			return fmt.Errorf("exclude %q: %w", p, err)
 		}
 	}
-	for i, s := range c.Stops {
-		if err := checkRelPath(s.Path); err != nil {
-			return fmt.Errorf("stops %q: %w", s.Path, err)
-		}
-		if s.Host == "" || s.Stack == "" {
-			return fmt.Errorf("stops %q: host and stack are required", s.Path)
+	var seen []string // chemins de stops déjà vus
+	for _, s := range c.Stops {
+		if len(s.Paths) == 0 || s.Host == "" || s.Stack == "" {
+			return fmt.Errorf("stops %s: paths, host and stack are required", s.Label())
 		}
 		if slices.Contains(forbiddenStacks, s.Stack) {
-			return fmt.Errorf("stops %q: stack %s must never be stopped", s.Path, s.Stack)
+			return fmt.Errorf("stops %s: stack %s must never be stopped", s.Label(), s.Stack)
 		}
-		for _, o := range c.Stops[:i] {
-			if Within(s.Path, o.Path) || Within(o.Path, s.Path) {
-				return fmt.Errorf("stops %q and %q overlap", o.Path, s.Path)
+		for _, p := range s.Paths {
+			if err := checkRelPath(p); err != nil {
+				return fmt.Errorf("stops %q: %w", p, err)
 			}
-		}
-		// Un exclude peut être dans un dossier de stops (ex. paperless/export), pas l'inverse.
-		for _, e := range c.Exclude {
-			if Within(s.Path, e) {
-				return fmt.Errorf("stops %q is excluded by %q", s.Path, e)
+			for _, o := range seen {
+				if Within(p, o) || Within(o, p) {
+					return fmt.Errorf("stops %q and %q overlap", o, p)
+				}
+			}
+			seen = append(seen, p)
+			// Un exclude peut être dans un dossier de stops (ex. paperless/export), pas l'inverse.
+			for _, e := range c.Exclude {
+				if Within(p, e) {
+					return fmt.Errorf("stops %q is excluded by %q", p, e)
+				}
 			}
 		}
 	}
 	if len(c.Stops) > 0 && orchestratorURL == "" {
 		return errors.New("ORCHESTRATOR_URL is required when stops is set")
+	}
+	return nil
+}
+
+// checkSources vérifie la config face aux montages : chaque dossier de premier niveau a un
+// emplacement d'hôte pour RESTORE.md, et chaque dossier de stops existe.
+func checkSources(c *AppConfigFile) error {
+	entries, err := os.ReadDir(c.BackupSrc)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if _, ok := c.RestorePaths[e.Name()]; !ok {
+			return fmt.Errorf("restorePaths: no host path for %q", e.Name())
+		}
+	}
+	for _, s := range c.Stops {
+		for _, p := range s.Paths {
+			if _, err := os.Stat(filepath.Join(c.BackupSrc, p)); err != nil {
+				return fmt.Errorf("stops %q: %w", p, err)
+			}
+		}
 	}
 	return nil
 }
@@ -183,4 +212,17 @@ func checkRelPath(p string) error {
 // Within dit si path est base ou un chemin sous base (chemins relatifs propres).
 func Within(path, base string) bool {
 	return path == base || strings.HasPrefix(path, base+"/")
+}
+
+// HostPath donne l'emplacement sur l'hôte d'un chemin relatif à BackupSrc.
+func (c *AppConfigFile) HostPath(rel string) string {
+	top, sub, _ := strings.Cut(rel, "/")
+	root, ok := c.RestorePaths[top]
+	if !ok {
+		root = filepath.Join(c.BackupSrc, top) // checkSources l'empêche au démarrage
+	}
+	if sub == "" {
+		return root
+	}
+	return root + "/" + sub
 }

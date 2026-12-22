@@ -2,8 +2,8 @@ package backup
 
 import (
 	"fmt"
-	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -11,18 +11,16 @@ import (
 	"mgarnier11.fr/go/autosaver/config"
 )
 
-// restoreDoc écrit RESTORE.md : de quoi tout restaurer avec la seule clé privée. Aucune valeur
-// d'environnement n'y entre : restorePath est recopié tel quel, variables comprises.
-func restoreDoc(cfg *config.AppConfigFile, startedAt time.Time, a *archive, copies []stoppedCopy, warnings []string) []byte {
+// restoreDoc écrit RESTORE.md : pour chaque snapshot de la nuit, la commande qui le restaure.
+// Aucune valeur d'environnement n'y entre : restorePaths est recopié tel quel, variables comprises.
+func restoreDoc(cfg *config.AppConfigFile, startedAt time.Time, tag string, stopped []stoppedSnapshot, rest snapshotResult, warnings []string) []byte {
 	var b strings.Builder
 	p := func(format string, args ...any) { fmt.Fprintf(&b, format+"\n", args...) }
-	name := strings.TrimSuffix(cfg.FileName, filepath.Ext(cfg.FileName))
 
-	p("# Restauration de %s", name)
+	p("# Restauration de %s", cfg.Host)
 	p("")
 	p("- Sauvegarde du %s (heure de Paris), autosaver %s.", startedAt.In(parisLocation).Format("02/01/2006 15:04"), buildinfo.Get().Version)
-	p("- Source : `%s` dans le conteneur, soit `%s` sur l'hôte.", cfg.BackupSrc, cfg.RestorePath)
-	p("- %d fichiers, %s avant compression.", a.files, formatBytes(a.readBytes))
+	p("- Snapshots de cette nuit : étiquette `%s`, hôte `%s`.", tag, cfg.Host)
 
 	if len(warnings) > 0 {
 		p("")
@@ -34,16 +32,20 @@ func restoreDoc(cfg *config.AppConfigFile, startedAt time.Time, a *archive, copi
 	}
 
 	p("")
-	p("## 1. Déchiffrer et extraire")
+	p("## 0. Accès au dépôt")
+	p("")
+	p("Avec restic 0.17 ou plus récent, en root pour que les propriétaires des fichiers soient restaurés :")
 	p("")
 	p("```sh")
-	p("gpg --import autosaver-private.asc   # une fois par machine")
-	p("gpg --output %s --decrypt %s.gpg", cfg.FileName, cfg.FileName)
-	p("unzip %s -d restore/", cfg.FileName)
+	p("export RESTIC_REPOSITORY=%s", cfg.Repository.URL())
+	p("export RESTIC_PASSWORD=…   # conservé hors du homelab")
+	p("restic snapshots --tag %s", tag)
 	p("```")
+	p("")
+	p("Ce fichier se relit avec `restic dump latest --tag restore-doc /RESTORE.md`.")
 
 	p("")
-	p("## 2. Reprendre les compose de cette date")
+	p("## 1. Reprendre les compose de cette date")
 	p("")
 	p("Les dossiers de bases ne se relisent qu'avec la même version majeure de Postgres ou MariaDB que")
 	p("celle de la sauvegarde :")
@@ -52,22 +54,39 @@ func restoreDoc(cfg *config.AppConfigFile, startedAt time.Time, a *archive, copi
 	p(`git -C orchestrator checkout $(git -C orchestrator rev-list -1 --before="%s" main)`, startedAt.UTC().Format(time.RFC3339))
 	p("```")
 
-	if len(copies) > 0 {
+	if len(stopped) > 0 {
 		p("")
-		p("## 3. Dossiers copiés stack arrêtée")
+		p("## 2. Dossiers sauvegardés stack arrêtée")
 		p("")
-		p("Pour chacun : arrêter la stack, remplacer le dossier, remettre le propriétaire, relancer.")
-		for _, c := range copies {
-			writeStoppedCopy(p, cfg, c)
+		p("Pour chacun : arrêter la stack, restaurer, relancer. `--delete` retire ce qui n'est pas dans le")
+		p("snapshot.")
+		for _, s := range stopped {
+			writeStopped(p, cfg, s)
 		}
 	}
 
 	p("")
-	p("## 4. Autres dossiers")
+	p("## 3. Le reste")
 	p("")
-	p("Copiés sans arrêt de stack. Pour en restaurer un, arrêter la stack qui l'utilise, remplacer le")
-	p("dossier avec `rsync -a --delete` (en ajoutant `--exclude` pour les chemins non sauvegardés qu'il")
-	p("contient), puis la relancer.")
+	p("Sauvegardé sans arrêt de stack. Pour un dossier précis, arrêter la stack qui l'utilise et ajouter")
+	p("son chemin après `:` et `--target`. Pas de `--delete` ici : les dossiers de la section 2 ne sont")
+	p("pas dans ce snapshot et seraient effacés.")
+	p("")
+	writeFailure(p, rest, cfg.BackupSrc)
+	p("```sh")
+	tops := make([]string, 0, len(cfg.RestorePaths))
+	for top := range cfg.RestorePaths {
+		tops = append(tops, top)
+	}
+	slices.Sort(tops)
+	for _, top := range tops {
+		// Un dossier de premier niveau entièrement dans stops n'est pas dans ce snapshot.
+		if slices.ContainsFunc(cfg.Stops, func(s config.StopConfig) bool { return slices.Contains(s.Paths, top) }) {
+			continue
+		}
+		p("restic restore %s:%s --target %s", shortID(rest.ID), filepath.Join(cfg.BackupSrc, top), cfg.HostPath(top))
+	}
+	p("```")
 
 	if len(cfg.Exclude) > 0 {
 		p("")
@@ -81,47 +100,58 @@ func restoreDoc(cfg *config.AppConfigFile, startedAt time.Time, a *archive, copi
 	return []byte(b.String())
 }
 
-func writeStoppedCopy(p func(string, ...any), cfg *config.AppConfigFile, c stoppedCopy) {
-	s := c.Stop
-	target := fmt.Sprintf("stack %s (%s)", s.Stack, s.Host)
-	cli := fmt.Sprintf("orchestrator-cli %s %s", s.Stack, s.Host)
+func writeStopped(p func(string, ...any), cfg *config.AppConfigFile, s stoppedSnapshot) {
+	stop := s.Stop
+	target := fmt.Sprintf("stack %s (%s)", stop.Stack, stop.Host)
+	cli := fmt.Sprintf("orchestrator-cli %s %s", stop.Stack, stop.Host)
 	service := ""
-	if s.Service != "" {
-		target = fmt.Sprintf("service %s de la stack %s (%s)", s.Service, s.Stack, s.Host)
-		service = " --service " + s.Service
-	}
-	dest := path.Join(cfg.RestorePath, s.Path)
-
-	// --delete effacerait à la restauration ce qui n'a pas été sauvegardé.
-	rsync := "rsync -a --delete"
-	for _, e := range cfg.Exclude {
-		if rel, ok := strings.CutPrefix(e, s.Path+"/"); ok {
-			rsync += " --exclude /" + rel
-		}
+	if stop.Service != "" {
+		target = fmt.Sprintf("service %s de la stack %s (%s)", stop.Service, stop.Stack, stop.Host)
+		service = " --service " + stop.Service
 	}
 
 	p("")
-	p("### %s — %s", s.Path, target)
+	p("### %s — %s", strings.Join(stop.Paths, ", "), target)
 	p("")
-	if c.HotCopy != "" {
-		p("⚠️ Copie à chaud : l'arrêt a échoué (%s). Les bases de ce dossier peuvent être", c.HotCopy)
+	if s.HotCopy != "" {
+		p("⚠️ Sauvegarde à chaud : l'arrêt a échoué (%s). Les bases de ce dossier peuvent être", s.HotCopy)
 		p("incohérentes.")
 		p("")
 	}
+	writeFailure(p, s.snapshotResult, filepath.Join(cfg.BackupSrc, stop.Paths[0]))
 	p("```sh")
 	p("%s stop%s", cli, service)
-	p("%s restore/%s/ %s/", rsync, s.Path, dest)
-	if c.Tree.ownerIsKnown {
-		p("sudo chown -R %d:%d %s", c.Tree.UID, c.Tree.GID, dest)
+	for _, path := range stop.Paths {
+		cmd := fmt.Sprintf("restic restore %s:%s --target %s --delete", shortID(s.ID), filepath.Join(cfg.BackupSrc, path), cfg.HostPath(path))
+		// --delete effacerait ce qui n'a pas été sauvegardé : les exclusions du dossier sont protégées.
+		for _, e := range cfg.Exclude {
+			if rel, ok := strings.CutPrefix(e, path+"/"); ok {
+				cmd += " --exclude /" + rel
+			}
+		}
+		p("%s", cmd)
 	}
 	p("%s start%s", cli, service)
 	p("```")
-	if c.Tree.OtherOwners > 0 {
+	if stop.Notes != "" {
 		p("")
-		p("%d fichiers ou dossiers ont un autre propriétaire que %d:%d, à vérifier après le `chown`.", c.Tree.OtherOwners, c.Tree.UID, c.Tree.GID)
+		p("%s", stop.Notes)
 	}
-	if s.Notes != "" {
-		p("")
-		p("%s", s.Notes)
+}
+
+// writeFailure signale un snapshot raté cette nuit et dit où trouver le précédent.
+func writeFailure(p func(string, ...any), s snapshotResult, path string) {
+	if s.Err == nil {
+		return
 	}
+	p("⚠️ Snapshot raté cette nuit (%v). Prendre le précédent, listé par", s.Err)
+	p("`restic snapshots --path %s`, à la place de `<snapshot>`.", path)
+	p("")
+}
+
+func shortID(id string) string {
+	if id == "" {
+		return "<snapshot>"
+	}
+	return id[:min(8, len(id))]
 }

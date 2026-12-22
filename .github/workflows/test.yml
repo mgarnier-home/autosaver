@@ -32,6 +32,16 @@ jobs:
         with:
           go-version-file: go.mod
 
+      # Le test d'intégration du paquet restic lance le vrai binaire, celui de l'image (Dockerfile).
+      - name: Installation de restic
+        run: |
+          id=$(docker create docker.io/restic/restic:0.20.0@sha256:93999df80d4ac6cb148e82d2ef1fe6a81996f17ff535e772723538211b31555a)
+          mkdir -p "$RUNNER_TEMP/bin"
+          docker cp "$id:/usr/bin/restic" "$RUNNER_TEMP/bin/restic"
+          docker rm "$id"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/restic" version
+
       - name: Analyse statique
         run: go vet ./...
 

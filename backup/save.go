@@ -4,10 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"io/fs"
+	"os"
 	"path/filepath"
-	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -17,6 +16,7 @@ import (
 	"github.com/mgarnier-home/utils/ntfy"
 	"mgarnier11.fr/go/autosaver/config"
 	"mgarnier11.fr/go/autosaver/external"
+	"mgarnier11.fr/go/autosaver/restic"
 	"mgarnier11.fr/go/autosaver/stats"
 )
 
@@ -36,14 +36,23 @@ var Stats *stats.Store
 
 // summary rassemble ce que les notifications affichent d'une sauvegarde.
 type summary struct {
-	StartedAt    time.Time
-	Duration     time.Duration
-	SourceBytes  int64
-	ArchiveBytes int64
-	Files        int
-	Step         string  // étape atteinte, renseignée en cas d'échec
-	Percent      float64 // progression de cette étape
-	Warnings     []string
+	StartedAt   time.Time
+	Duration    time.Duration
+	SourceBytes int64 // octets lus par restic
+	SentBytes   int64 // octets envoyés au dépôt, après déduplication et compression
+	Files       int64
+	Snapshots   int
+	Warnings    []string
+}
+
+// repository est ce que la sauvegarde demande au dépôt : *restic.Repo, ou un faux dans les tests.
+type repository interface {
+	Prepare() error
+	Backup(paths, excludes, tags []string, progress func(percent float64)) (restic.Summary, error)
+	BackupFile(name string, content []byte, tags []string) (restic.Summary, error)
+	Forget(daily, monthly int) error
+	Prune() error
+	Check(subset string) error
 }
 
 func RunSave(appConfig *config.AppConfigFile) bool {
@@ -78,10 +87,6 @@ func RunSave(appConfig *config.AppConfigFile) bool {
 
 		Stats.Start()
 		err := save(appConfig, Stats, sum)
-		// Lu avant Finish, qui efface la progression de l'exécution en cours.
-		if progress := Stats.Snapshot().Progress; progress != nil {
-			sum.Step, sum.Percent = progress.Step, progress.Percent
-		}
 		Stats.Finish(err)
 
 		sum.Duration = time.Since(sum.StartedAt)
@@ -98,7 +103,7 @@ func RunSave(appConfig *config.AppConfigFile) bool {
 			logger.Infof("Successfully saved")
 		}
 
-		title, message, tags := notification(appConfig.FileName, sum, err)
+		title, message, tags := notification(appConfig.Host, sum, err)
 		if err := ntfy.SendNotification(title, message, tags); err != nil {
 			logger.Errorf("Failed to send ntfy notification: %s", err)
 		}
@@ -111,9 +116,20 @@ func RunSave(appConfig *config.AppConfigFile) bool {
 type job struct {
 	cfg   *config.AppConfigFile
 	stack stackAction
+	repo  repository
 	rec   *stats.Store
 	sum   *summary
 }
+
+// stepError arrête la sauvegarde à une étape ; les autres erreurs (un snapshot raté) la laissent
+// continuer.
+type stepError struct {
+	step string
+	err  error
+}
+
+func (e *stepError) Error() string { return e.err.Error() }
+func (e *stepError) Unwrap() error { return e.err }
 
 func (j *job) warn(msg string) {
 	logger.Warnf("%s", msg)
@@ -121,81 +137,148 @@ func (j *job) warn(msg string) {
 	j.rec.Warn(msg)
 }
 
-func (j *job) excluded(rel string) bool {
-	return slices.ContainsFunc(j.cfg.Exclude, func(e string) bool { return config.Within(rel, e) })
+func (j *job) step(name string, fn func() error) error {
+	j.rec.Step(name)
+	if err := fn(); err != nil {
+		return &stepError{step: name, err: err}
+	}
+	return nil
 }
 
-// fill copie d'abord les dossiers de stops, chacun stack arrêtée, puis le reste, et termine par
-// RESTORE.md, qui connaît alors les alertes et les propriétaires relevés.
-func (j *job) fill(a *archive) error {
-	var copies []stoppedCopy
-	for _, stop := range j.cfg.Stops {
-		c, err := j.copyStopped(a, stop)
-		copies = append(copies, c)
-		if err != nil {
-			return err
-		}
-	}
+func (j *job) abs(rel string) string { return filepath.Join(j.cfg.BackupSrc, rel) }
 
-	_, err := a.addTree(j.cfg.BackupSrc, ".", func(rel string) bool {
-		return j.excluded(rel) || slices.ContainsFunc(j.cfg.Stops, func(s config.StopConfig) bool { return rel == s.Path })
-	})
-	if err != nil {
-		return err
+func (j *job) excludes() []string {
+	var e []string
+	for _, rel := range j.cfg.Exclude {
+		e = append(e, j.abs(rel))
 	}
-
-	return a.addFile("RESTORE.md", restoreDoc(j.cfg, j.sum.StartedAt, a, copies, j.sum.Warnings))
+	return e
 }
 
-// sourceBytes est la taille à copier : backupSrc moins les exclusions, pour une progression juste.
-func (j *job) sourceBytes() (int64, error) {
-	size, err := common.GetDirSize(j.cfg.BackupSrc)
-	if err != nil {
-		return 0, err
-	}
-	for _, e := range j.cfg.Exclude {
-		excluded, err := common.GetDirSize(filepath.Join(j.cfg.BackupSrc, e))
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return 0, err
-		}
-		size -= excluded
-	}
-	return size, nil
-}
-
-func save(appConfig *config.AppConfigFile, rec *stats.Store, sum *summary) error {
-	logger.Infof("Starting backup of %s", appConfig.BackupSrc)
-
-	j := &job{cfg: appConfig, rec: rec, sum: sum, stack: orchestratorAction}
+// run sauvegarde les dossiers de stops, chacun stack arrêtée, puis le reste, puis RESTORE.md, qui
+// cite alors les snapshots de la nuit. Un snapshot raté n'arrête pas les suivants.
+func (j *job) run() error {
 	// Une sauvegarde interrompue a pu laisser des stacks arrêtées.
-	restartPending(j.stack, rec, j.warn)
+	restartPending(j.stack, j.rec, j.warn)
 
-	sourceBytes, err := j.sourceBytes()
-	if err != nil {
-		return fmt.Errorf("failed to get folder size: %w", err)
-	}
-	sum.SourceBytes = sourceBytes
-	rec.SetSourceBytes(sourceBytes)
-
-	lastPercent := 0.0
-	progress := func(readBytes int64) {
-		percent := float64(readBytes) / float64(max(sourceBytes, 1)) * 100
-		rec.Progress(percent)
-		if percent-lastPercent > 1 {
-			lastPercent = percent
-			logger.Infof("Backup progress: %d%%", int(percent))
-		}
-	}
-	write := func(w io.Writer) error {
-		// Tourne dans la goroutine de l'envoi : CopyToRemote attend sa fin avant de rendre la main.
-		files, err := writeArchive(w, config.Config.PublicKey, progress, j.fill)
-		sum.Files = files
+	// Avant tout arrêt de stack : un dépôt injoignable ne doit couper aucune appli.
+	if err := j.step("prepare", j.repo.Prepare); err != nil {
 		return err
 	}
 
-	sum.ArchiveBytes, err = external.CopyToRemote(appConfig.RemoteDest, appConfig.FileName+".gpg", write, rec)
-	rec.SetArchiveBytes(sum.ArchiveBytes)
+	paris := j.sum.StartedAt.In(parisLocation)
+	tag := "run-" + paris.Format("2006-01-02-1504")
+	var failed []error
+
+	j.rec.Step("stops")
+	var stopped []stoppedSnapshot
+	for _, stop := range j.cfg.Stops {
+		s := j.backupStopped(stop, tag)
+		stopped = append(stopped, s)
+		if s.Err != nil {
+			failed = append(failed, fmt.Errorf("%s : %w", stop.Label(), s.Err))
+		}
+	}
+
+	j.rec.Step("backup")
+	excludes := j.excludes()
+	for _, s := range j.cfg.Stops {
+		for _, p := range s.Paths {
+			excludes = append(excludes, j.abs(p))
+		}
+	}
+	var rest snapshotResult
+	rest.ID, rest.Err = j.backup([]string{j.cfg.BackupSrc}, excludes, tag, "reste")
+	if rest.Err != nil {
+		failed = append(failed, fmt.Errorf("reste : %w", rest.Err))
+	}
+
+	err := j.step("restoreDoc", func() error {
+		doc := restoreDoc(j.cfg, j.sum.StartedAt, tag, stopped, rest, j.sum.Warnings)
+		_, err := j.repo.BackupFile("RESTORE.md", doc, []string{tag, "restore-doc"})
+		return err
+	})
+	if err == nil {
+		err = j.step("forget", func() error { return j.repo.Forget(j.cfg.Retention.Daily, j.cfg.Retention.Monthly) })
+	}
+	if err == nil && paris.Weekday() == time.Sunday {
+		err = j.step("prune", j.repo.Prune)
+		if err == nil {
+			err = j.step("check", j.check)
+		}
+	}
+	return errors.Join(append(failed, err)...)
+}
+
+// backup fait un snapshot et rend son identifiant. Des fichiers illisibles donnent une alerte, pas
+// un échec : le snapshot existe.
+func (j *job) backup(paths, excludes []string, tags ...string) (string, error) {
+	logger.Infof("Backing up %s", strings.Join(paths, ", "))
+	sum, err := j.repo.Backup(paths, excludes, tags, j.rec.Progress)
+	if errors.Is(err, restic.ErrIncomplete) {
+		j.warn(fmt.Sprintf("%s : fichiers illisibles : %v", strings.Join(paths, ", "), err))
+		err = nil
+	}
+	if err != nil {
+		return "", err
+	}
+	j.sum.SourceBytes += sum.TotalBytesProcessed
+	j.sum.SentBytes += sum.DataAddedPacked
+	j.sum.Files += sum.TotalFilesProcessed
+	j.sum.Snapshots++
+	j.rec.SetSourceBytes(j.sum.SourceBytes)
+	j.rec.SetArchiveBytes(j.sum.SentBytes)
+	return sum.SnapshotID, nil
+}
+
+// check relit chaque dimanche un douzième des données, un autre chaque semaine : tout le dépôt est
+// relu en douze semaines. Un échec signale des données abîmées : il a sa propre alerte.
+func (j *job) check() error {
+	err := j.repo.Check(checkSubset(j.sum.StartedAt))
+	if err != nil {
+		title := "Dépôt restic de " + j.cfg.Host + " à vérifier"
+		message := fmt.Sprintf("restic check a échoué : %v\nÀ lancer : restic check --read-data", err)
+		if err := sendNotification(title, message, "rotating_light"); err != nil {
+			logger.Errorf("Failed to send ntfy notification: %s", err)
+		}
+	}
 	return err
+}
+
+// checkSubset compte les semaines depuis l'epoch, pas les semaines ISO : la fraction avance de 1
+// chaque dimanche, même au changement d'année.
+func checkSubset(t time.Time) string {
+	week := t.Unix() / (7 * 24 * 3600)
+	return fmt.Sprintf("%d/12", week%12+1)
+}
+
+func save(cfg *config.AppConfigFile, rec *stats.Store, sum *summary) error {
+	logger.Infof("Starting backup of %s", cfg.BackupSrc)
+	repo, err := newRepo(cfg)
+	if err != nil {
+		return &stepError{step: "prepare", err: err}
+	}
+	j := &job{cfg: cfg, stack: orchestratorAction, repo: repo, rec: rec, sum: sum}
+	return j.run()
+}
+
+// newRepo prépare l'accès SFTP de restic : la clé SSH est écrite hors de /config, la clé d'hôte
+// de la storage box est retenue dans /config au premier contact puis vérifiée.
+func newRepo(cfg *config.AppConfigFile) (*restic.Repo, error) {
+	keyFile := filepath.Join(os.TempDir(), "autosaver-ssh-key")
+	// Une valeur d'env sur une ligne peut garder ses \n littéraux ; ssh exige un saut de ligne final.
+	key := strings.TrimRight(strings.ReplaceAll(config.Config.SSHPrivateKey, `\n`, "\n"), "\n") + "\n"
+	if err := os.WriteFile(keyFile, []byte(key), 0o600); err != nil {
+		return nil, fmt.Errorf("failed to write SSH key: %w", err)
+	}
+	knownHosts := filepath.Join(filepath.Dir(config.Config.ConfigFilePath), "known_hosts")
+	return &restic.Repo{
+		Repository: cfg.Repository.URL(),
+		Password:   config.Config.ResticPassword,
+		Host:       cfg.Host,
+		Options: []string{"-o", "sftp.args=-i " + keyFile + " -o UserKnownHostsFile=" + knownHosts +
+			" -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o LogLevel=ERROR"},
+	}, nil
 }
 
 // orchestratorAction pilote les stacks par l'API d'orchestrator-cli.
