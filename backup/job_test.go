@@ -37,13 +37,13 @@ func (f *fake) action(target config.StopConfig, action string) error {
 
 func (f *fake) Prepare() error { return f.event("prepare") }
 
-func (f *fake) Backup(paths, excludes, tags []string, progress func(float64)) (restic.Summary, error) {
+func (f *fake) Backup(paths, excludes, tags []string, progress func(restic.Status)) (restic.Summary, error) {
 	f.backups = append(f.backups, fakeBackup{paths, excludes, tags})
 	err := f.event("backup " + strings.Join(paths, " "))
 	if err != nil && !errors.Is(err, restic.ErrIncomplete) {
 		return restic.Summary{}, err
 	}
-	progress(100)
+	progress(restic.Status{PercentDone: 100, BytesDone: 100, TotalBytes: 100})
 	f.n++
 	return restic.Summary{SnapshotID: fmt.Sprintf("%08d%s", f.n, strings.Repeat("f", 56)), TotalFilesProcessed: 2, TotalBytesProcessed: 100, DataAddedPacked: 10}, err
 }
@@ -56,8 +56,8 @@ func (f *fake) BackupFile(name string, content []byte, tags []string) (restic.Su
 	return restic.Summary{SnapshotID: "doc"}, f.event("file " + name + " " + strings.Join(tags, ","))
 }
 
-func (f *fake) Forget(daily, monthly int) error {
-	return f.event(fmt.Sprintf("forget %d %d", daily, monthly))
+func (f *fake) Forget(daily, monthly int) (int, error) {
+	return 2, f.event(fmt.Sprintf("forget %d %d", daily, monthly))
 }
 func (f *fake) Prune() error              { return f.event("prune") }
 func (f *fake) Check(subset string) error { return f.event("check " + subset) }
@@ -138,6 +138,20 @@ func TestJobBacksUpStoppedFoldersBetweenStopAndStart(t *testing.T) {
 	}
 	if len(j.sum.Warnings) != 0 || len(j.rec.PendingStarts()) != 0 {
 		t.Errorf("alertes %v, stacks à relancer %v", j.sum.Warnings, j.rec.PendingStarts())
+	}
+
+	// /stats garde un résumé par snapshot, dans l'ordre, avec la coupure des entrées de stops.
+	j.rec.Finish(nil)
+	snaps := j.rec.Snapshot().History[0].Snapshots
+	var labels []string
+	for _, s := range snaps {
+		labels = append(labels, s.Label)
+	}
+	if want := []string{"immich (athena)", "paperless/db (athena)", "storage (atlas)", "reste"}; !slices.Equal(labels, want) {
+		t.Errorf("snapshots de /stats : %v", labels)
+	}
+	if s := snaps[0]; !strings.HasPrefix(s.ID, "00000001") || s.SourceBytes != 100 || s.SentBytes != 10 || s.Files != 2 || s.HotCopy || s.Error != "" {
+		t.Errorf("snapshot d'immich : %+v", s)
 	}
 
 	doc := f.docs["RESTORE.md"]
@@ -229,6 +243,10 @@ func TestJobStopFailureBacksUpHotAndStillStarts(t *testing.T) {
 	if len(j.sum.Warnings) != 1 || !strings.Contains(j.sum.Warnings[0], "sauvegarde à chaud") {
 		t.Errorf("alertes : %v", j.sum.Warnings)
 	}
+	j.rec.Finish(nil)
+	if s := j.rec.Snapshot().History[0].Snapshots[0]; !s.HotCopy {
+		t.Errorf("la sauvegarde à chaud doit se voir dans /stats : %+v", s)
+	}
 	if !strings.Contains(f.docs["RESTORE.md"], "⚠️ Sauvegarde à chaud : l'arrêt a échoué") {
 		t.Errorf("RESTORE.md ne signale pas la sauvegarde à chaud :\n%s", f.docs["RESTORE.md"])
 	}
@@ -248,6 +266,10 @@ func TestJobBackupFailureContinuesAndStillStarts(t *testing.T) {
 	}
 	if len(j.rec.PendingStarts()) != 0 {
 		t.Errorf("stack laissée à relancer : %v", j.rec.PendingStarts())
+	}
+	j.rec.Finish(err)
+	if s := j.rec.Snapshot().History[0].Snapshots[0]; s.ID != "" || s.Error != "broken pipe" {
+		t.Errorf("snapshot raté dans /stats : %+v", s)
 	}
 	doc := f.docs["RESTORE.md"]
 	if !strings.Contains(doc, "⚠️ Snapshot raté cette nuit (broken pipe)") ||
@@ -295,7 +317,7 @@ func TestJobIncompleteSnapshotIsAWarning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(j.sum.Warnings) != 1 || !strings.Contains(j.sum.Warnings[0], "/backups : fichiers illisibles") {
+	if len(j.sum.Warnings) != 1 || !strings.Contains(j.sum.Warnings[0], "reste : fichiers illisibles") {
 		t.Errorf("alertes : %v", j.sum.Warnings)
 	}
 	if !strings.Contains(f.docs["RESTORE.md"], "restic restore 00000004:/backups/docker-data") {
