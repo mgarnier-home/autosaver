@@ -9,7 +9,10 @@ propre snapshot, puis la stack est relancée. Rien n'est écrit sur le disque lo
 Une sauvegarde se lance avec `GET /run` ; `GET /last` donne le résultat de la dernière exécution,
 et `GET /stats` l'historique des 30 dernières (JSON, format décrit dans
 `docs/superpowers/specs/2026-10-29-stats-design.md`). Depuis la 3.0.0, `sourceBytes` compte les
-octets lus par restic et `archiveBytes` les octets réellement envoyés au dépôt. L'historique est
+octets lus par restic et `archiveBytes` les octets réellement envoyés au dépôt. Depuis la 3.1.0,
+chaque exécution liste ses `snapshots` (nom, identifiant, durée, octets lus et envoyés, fichiers,
+durée de coupure de la stack, sauvegarde à chaud, erreur), et `progress` donne le snapshot en cours
+(`label`), les octets traités sur le total et le temps restant estimé par restic. L'historique est
 conservé dans `<config>.stats.json`, à côté du fichier de configuration.
 
 ## Configuration

@@ -30,6 +30,18 @@ type Repo struct {
 	Password   string
 	Host       string   // --host des snapshots et de forget
 	Options    []string // options globales, ex. -o sftp.args=…
+	// Log reçoit chaque ligne de stderr (avertissements, fichiers illisibles) ; peut être nil.
+	Log func(line string)
+}
+
+// Status est un message « status » de restic backup --json : la progression d'un snapshot.
+type Status struct {
+	PercentDone      float64 `json:"percent_done"` // en %, de 0 à 100
+	SecondsRemaining int64   `json:"seconds_remaining"`
+	BytesDone        int64   `json:"bytes_done"`
+	TotalBytes       int64   `json:"total_bytes"`
+	FilesDone        int64   `json:"files_done"`
+	TotalFiles       int64   `json:"total_files"`
 }
 
 // Summary est le message « summary » de restic backup --json.
@@ -41,8 +53,8 @@ type Summary struct {
 }
 
 type message struct {
-	Type        string  `json:"message_type"`
-	PercentDone float64 `json:"percent_done"`
+	Type string `json:"message_type"`
+	Status
 	Summary
 }
 
@@ -60,7 +72,7 @@ func (r *Repo) Prepare() error {
 }
 
 // Backup sauvegarde paths (chemins absolus) en un snapshot. excludes sont des motifs restic.
-func (r *Repo) Backup(paths, excludes, tags []string, progress func(percent float64)) (Summary, error) {
+func (r *Repo) Backup(paths, excludes, tags []string, progress func(Status)) (Summary, error) {
 	args := r.backupArgs(tags)
 	for _, e := range excludes {
 		args = append(args, "--exclude", e)
@@ -74,9 +86,21 @@ func (r *Repo) BackupFile(name string, content []byte, tags []string) (Summary, 
 	return r.backup(bytes.NewReader(content), nil, args...)
 }
 
-func (r *Repo) Forget(daily, monthly int) error {
-	return r.run(nil, nil, "forget", "--host", r.Host,
+// Forget applique la rétention et rend le nombre de snapshots retirés.
+func (r *Repo) Forget(daily, monthly int) (int, error) {
+	removed := 0
+	err := r.run(nil, func(line []byte) {
+		var groups []struct {
+			Remove []json.RawMessage `json:"remove"`
+		}
+		if json.Unmarshal(line, &groups) == nil {
+			for _, g := range groups {
+				removed += len(g.Remove)
+			}
+		}
+	}, "forget", "--json", "--host", r.Host,
 		"--keep-daily", strconv.Itoa(daily), "--keep-monthly", strconv.Itoa(monthly))
+	return removed, err
 }
 
 func (r *Repo) Prune() error {
@@ -96,7 +120,7 @@ func (r *Repo) backupArgs(tags []string) []string {
 	return args
 }
 
-func (r *Repo) backup(stdin io.Reader, progress func(float64), args ...string) (Summary, error) {
+func (r *Repo) backup(stdin io.Reader, progress func(Status), args ...string) (Summary, error) {
 	var sum Summary
 	err := r.run(stdin, func(line []byte) {
 		var m message
@@ -106,7 +130,8 @@ func (r *Repo) backup(stdin io.Reader, progress func(float64), args ...string) (
 		switch m.Type {
 		case "status":
 			if progress != nil {
-				progress(m.PercentDone * 100)
+				m.PercentDone *= 100
+				progress(m.Status)
 			}
 		case "summary":
 			sum = m.Summary
@@ -128,7 +153,7 @@ func (r *Repo) run(stdin io.Reader, onLine func([]byte), args ...string) error {
 	// Le mot de passe passe par l'environnement, jamais par les arguments (visibles dans ps).
 	cmd.Env = append(os.Environ(), "RESTIC_REPOSITORY="+r.Repository, "RESTIC_PASSWORD="+r.Password)
 	cmd.Stdin = stdin
-	var stderr tail
+	stderr := tail{log: r.Log}
 	cmd.Stderr = &stderr
 
 	stdout, err := cmd.StdoutPipe()
@@ -180,20 +205,45 @@ func exitCode(err error) int {
 }
 
 // tail garde les dernières lignes de stderr, de quoi expliquer une erreur sans tout recopier.
-type tail struct{ lines []string }
+type tail struct {
+	lines []string
+	log   func(string)
+}
 
 const tailLines = 5
 
 func (t *tail) Write(p []byte) (int, error) {
 	for _, l := range strings.Split(strings.TrimRight(string(p), "\n"), "\n") {
-		if l = strings.TrimSpace(l); l != "" {
+		if l = readable(strings.TrimSpace(l)); l != "" {
 			t.lines = append(t.lines, l)
+			if t.log != nil {
+				t.log(l)
+			}
 		}
 	}
 	if len(t.lines) > tailLines {
 		t.lines = t.lines[len(t.lines)-tailLines:]
 	}
 	return len(p), nil
+}
+
+// readable rend lisible une erreur que restic écrit en JSON avec --json :
+// {"message_type":"error","error":{"message":"…"},"item":"/chemin"} -> « /chemin: … ».
+func readable(line string) string {
+	var m struct {
+		Type  string `json:"message_type"`
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+		Item string `json:"item"`
+	}
+	if json.Unmarshal([]byte(line), &m) != nil || m.Error.Message == "" {
+		return line
+	}
+	if m.Item == "" {
+		return m.Error.Message
+	}
+	return m.Item + ": " + m.Error.Message
 }
 
 func (t *tail) String() string { return strings.Join(t.lines, " | ") }

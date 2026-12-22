@@ -15,8 +15,9 @@ import (
 func TestStatsHandler(t *testing.T) {
 	backup.Stats = stats.Open(filepath.Join(t.TempDir(), "s.stats.json"), time.Now)
 	backup.Stats.Start()
-	backup.Stats.Step("zip")
-	backup.Stats.Progress(12.5)
+	backup.Stats.Step("stops")
+	backup.Stats.Target("paperless (athena)")
+	backup.Stats.Progress(12.5, 100, 800, 60)
 
 	rec := httptest.NewRecorder()
 	statsHandler(rec, httptest.NewRequest(http.MethodGet, "/stats", nil))
@@ -29,7 +30,8 @@ func TestStatsHandler(t *testing.T) {
 		t.Fatalf("JSON invalide : %v", err)
 	}
 	progress, _ := got["progress"].(map[string]any)
-	if got["running"] != true || progress["step"] != "zip" || progress["percent"] != 12.5 {
+	if got["running"] != true || progress["step"] != "stops" || progress["percent"] != 12.5 ||
+		progress["label"] != "paperless (athena)" || progress["secondsRemaining"] != 60.0 || progress["totalBytes"] != 800.0 {
 		t.Errorf("réponse %s", rec.Body.String())
 	}
 	// Champs attendus par homepage même sans succès ni historique.

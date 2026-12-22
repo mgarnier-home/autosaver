@@ -21,6 +21,26 @@ type Progress struct {
 	Step      string    `json:"step"`
 	Percent   float64   `json:"percent"`
 	StartedAt time.Time `json:"startedAt"`
+	// Label nomme ce qui est sauvegardé (« paperless (athena) », « reste ») ; les champs suivants
+	// viennent de restic et restent à zéro hors snapshot.
+	Label            string `json:"label,omitempty"`
+	BytesDone        int64  `json:"bytesDone,omitempty"`
+	TotalBytes       int64  `json:"totalBytes,omitempty"`
+	SecondsRemaining int64  `json:"secondsRemaining,omitempty"`
+}
+
+// RunSnapshot résume un snapshot d'une exécution.
+type RunSnapshot struct {
+	Label       string `json:"label"`
+	ID          string `json:"id,omitempty"` // vide si le snapshot a échoué
+	Seconds     int64  `json:"seconds"`
+	SourceBytes int64  `json:"sourceBytes"`
+	SentBytes   int64  `json:"sentBytes"`
+	Files       int64  `json:"files"`
+	// DowntimeSeconds : de l'arrêt à la relance de la stack, pour une entrée de stops.
+	DowntimeSeconds int64  `json:"downtimeSeconds,omitempty"`
+	HotCopy         bool   `json:"hotCopy,omitempty"`
+	Error           string `json:"error,omitempty"`
 }
 
 type Run struct {
@@ -33,6 +53,7 @@ type Run struct {
 	SourceBytes     int64            `json:"sourceBytes"`
 	ArchiveBytes    int64            `json:"archiveBytes"`
 	Warnings        []string         `json:"warnings,omitempty"`
+	Snapshots       []RunSnapshot    `json:"snapshots,omitempty"`
 }
 
 type Snapshot struct {
@@ -63,7 +84,7 @@ type Store struct {
 	current       *Run
 	step          string
 	stepStartedAt time.Time
-	percent       float64
+	progress      Progress // Step et StartedAt n'y sont remplis qu'à la lecture
 }
 
 // Open charge l'état depuis path. Un fichier absent ou illisible donne un état vide : les stats ne
@@ -115,13 +136,30 @@ func (s *Store) Step(name string) {
 		return
 	}
 	s.closeStep()
-	s.step, s.stepStartedAt, s.percent = name, s.now(), 0
+	s.step, s.stepStartedAt, s.progress = name, s.now(), Progress{}
 }
 
-func (s *Store) Progress(percent float64) {
+// Target annonce le snapshot qui commence ; sa progression repart de zéro.
+func (s *Store) Target(label string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.percent = percent
+	s.progress = Progress{Label: label}
+}
+
+// Progress met à jour la progression du snapshot en cours.
+func (s *Store) Progress(percent float64, bytesDone, totalBytes, secondsRemaining int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.progress.Percent, s.progress.BytesDone, s.progress.TotalBytes, s.progress.SecondsRemaining = percent, bytesDone, totalBytes, secondsRemaining
+}
+
+// AddSnapshot ajoute le résumé d'un snapshot à l'exécution en cours.
+func (s *Store) AddSnapshot(snap RunSnapshot) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.current != nil {
+		s.current.Snapshots = append(s.current.Snapshots, snap)
+	}
 }
 
 func (s *Store) SetSourceBytes(n int64) {
@@ -207,7 +245,9 @@ func (s *Store) Snapshot() Snapshot {
 		History:             append([]Run{}, s.state.History...),
 	}
 	if s.current != nil {
-		snap.Progress = &Progress{Step: s.step, Percent: s.percent, StartedAt: s.current.StartedAt}
+		p := s.progress
+		p.Step, p.StartedAt = s.step, s.current.StartedAt
+		snap.Progress = &p
 	}
 	return snap
 }

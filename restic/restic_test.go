@@ -5,6 +5,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -54,9 +56,8 @@ func TestBackupAndRestore(t *testing.T) {
 		t.Fatalf("dépôt existant : %v", err)
 	}
 
-	var percents []float64
 	sum, err := r.Backup([]string{filepath.Join(src, "paperless")}, []string{filepath.Join(src, "paperless/export")},
-		[]string{"run-x", "stop"}, func(p float64) { percents = append(percents, p) })
+		[]string{"run-x", "stop"}, func(Status) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,8 +97,15 @@ func TestBackupAndRestore(t *testing.T) {
 		t.Errorf("restic dump : %q %v", out, err)
 	}
 
-	if err := r.Forget(7, 12); err != nil {
-		t.Error(err)
+	// Trois snapshots de paperless le même jour : restic garde le dernier du jour et le plus ancien
+	// (rétention pas encore remplie), et retire celui du milieu.
+	for range 2 {
+		if _, err := r.Backup([]string{filepath.Join(src, "paperless")}, nil, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if removed, err := r.Forget(7, 12); err != nil || removed != 1 {
+		t.Errorf("forget : %d retirés, %v", removed, err)
 	}
 	if err := r.Prune(); err != nil {
 		t.Error(err)
@@ -121,10 +129,18 @@ func TestErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	if os.Getuid() != 0 {
+		var logged []string
+		r.Log = func(l string) { logged = append(logged, l) }
 		sum, err := r.Backup([]string{src}, nil, nil, nil)
 		if !errors.Is(err, ErrIncomplete) || sum.SnapshotID == "" {
 			t.Errorf("fichier illisible : %+v %v", sum, err)
 		}
+		// L'erreur JSON de restic est rendue lisible : chemin, puis message.
+		want := filepath.Join(src, "secret") + ": "
+		if !slices.ContainsFunc(logged, func(l string) bool { return strings.HasPrefix(l, want) }) {
+			t.Errorf("stderr journalisé : %q", logged)
+		}
+		r.Log = nil
 	}
 
 	// Un mauvais mot de passe ne doit jamais mener à un init.

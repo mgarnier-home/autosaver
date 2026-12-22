@@ -41,16 +41,23 @@ func TestRunRecordsStepsSizesAndProgress(t *testing.T) {
 
 	s.Start()
 	s.Step("zip")
+	s.Target("paperless (athena)")
 	c.advance(10 * time.Second)
-	s.Progress(50)
+	s.Progress(50, 500, 1000, 12)
 
 	snap := s.Snapshot()
-	if !snap.Running || snap.Progress == nil || *snap.Progress != (Progress{Step: "zip", Percent: 50, StartedAt: start}) {
+	wantProgress := Progress{Step: "zip", Percent: 50, StartedAt: start, Label: "paperless (athena)", BytesDone: 500, TotalBytes: 1000, SecondsRemaining: 12}
+	if !snap.Running || snap.Progress == nil || *snap.Progress != wantProgress {
 		t.Fatalf("progression pendant le zip : %+v", snap.Progress)
 	}
+	s.AddSnapshot(RunSnapshot{Label: "paperless (athena)", ID: "1a2b", Seconds: 10, DowntimeSeconds: 14})
 
 	s.SetSourceBytes(1000)
 	s.Step("encrypt")
+	// Une nouvelle étape efface la progression du snapshot précédent.
+	if p := s.Snapshot().Progress; p.Label != "" || p.Percent != 0 {
+		t.Errorf("progression après changement d'étape : %+v", p)
+	}
 	c.advance(5 * time.Second)
 	s.SetArchiveBytes(600)
 	s.Step("upload")
@@ -74,6 +81,7 @@ func TestRunRecordsStepsSizesAndProgress(t *testing.T) {
 		Steps:           map[string]int64{"zip": 10, "encrypt": 5, "upload": 20, "cleanup": 1},
 		SourceBytes:     1000,
 		ArchiveBytes:    600,
+		Snapshots:       []RunSnapshot{{Label: "paperless (athena)", ID: "1a2b", Seconds: 10, DowntimeSeconds: 14}},
 	}
 	if !reflect.DeepEqual(snap.History[0], want) {
 		t.Errorf("exécution %+v, attendu %+v", snap.History[0], want)

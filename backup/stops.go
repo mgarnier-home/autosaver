@@ -2,7 +2,6 @@ package backup
 
 import (
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/mgarnier-home/utils/logger"
@@ -40,19 +39,27 @@ func (j *job) backupStopped(stop config.StopConfig, tag string) stoppedSnapshot 
 	result := stoppedSnapshot{Stop: stop}
 
 	j.rec.AddPendingStart(stop)
-	logger.Infof("Stopping %s to back up %s", stop.Label(), strings.Join(stop.Paths, ", "))
+	stopAt := time.Now()
 	if err := j.stack(stop, "stop"); err != nil {
 		result.HotCopy = err.Error()
 		j.warn(fmt.Sprintf("%s : arrêt impossible, sauvegarde à chaud : %s", stop.Label(), err))
+	} else {
+		logger.Infof("Stopped %s in %s", stop.Label(), since(stopAt))
 	}
 
 	var paths []string
 	for _, p := range stop.Paths {
 		paths = append(paths, j.abs(p))
 	}
-	result.ID, result.Err = j.backup(paths, j.excludes(), tag, "stop")
+	snap, err := j.backup(stop.Label(), paths, j.excludes(), tag, "stop")
+	result.ID, result.Err = snap.ID, err
 
-	startStack(stop, j.stack, j.rec, j.warn)
+	if startStack(stop, j.stack, j.rec, j.warn) {
+		logger.Infof("Started %s, down for %s", stop.Label(), since(stopAt))
+	}
+	snap.DowntimeSeconds = int64(since(stopAt) / time.Second)
+	snap.HotCopy = result.HotCopy != ""
+	j.rec.AddSnapshot(snap)
 	return result
 }
 
