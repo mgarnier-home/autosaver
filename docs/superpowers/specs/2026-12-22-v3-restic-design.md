@@ -10,7 +10,7 @@ sauvegarde d'atlas aux données qui manquent aujourd'hui pour reconstruire le ho
 En 2.0.0, chaque nuit renvoie l'archive complète (19 Go pour atlas), et chaque jour conservé
 occupe autant de place sur la storage box. Restic découpe les fichiers en blocs et n'envoie que
 les blocs nouveaux : une nuit ordinaire envoie quelques centaines de Mo, et l'historique coûte peu
-de place. C'est ce qui rend possible d'ajouter les originaux d'Immich (39 Go) et les repos de dev.
+de place. C'est ce qui rend possible d'ajouter les originaux d'Immich (39 Go).
 
 Ce qui ne change pas : autosaver garde la main sur l'arrêt et la relance des stacks (2.0.0), les
 notifications ntfy, `/run`, `/last` et `/stats`.
@@ -18,7 +18,7 @@ notifications ntfy, `/run`, `/last` et `/stats`.
 **Critères de réussite :**
 
 - atlas sauvegarde `docker-data`, les originaux d'Immich, les données de seaweedfs (bucket des
-  secrets) et les repos personnels de dev ; athena sauvegarde son `docker-data` ;
+  secrets) ; athena sauvegarde son `docker-data` ;
 - chaque dossier de `stops` est sauvegardé pendant que sa stack est arrêtée, et la coupure dure le
   temps de **son** snapshot, pas toute la sauvegarde ;
 - une stack arrêtée par autosaver est toujours relancée (comportement de la 2.0.0 conservé) ;
@@ -36,8 +36,8 @@ notifications ntfy, `/run`, `/last` et `/stats`.
 | Outil | restic, appelé par autosaver (binaire dans l'image). Backrest n'est pas utilisé. |
 | Dépôts | un par hôte : `restic/atlas` et `restic/athena` sur la storage box |
 | Arrêt des stacks | une par une, comme en 2.0.0 : un snapshot par entrée de `stops` |
-| Contenu ajouté | originaux d'Immich, données seaweedfs, repos personnels de dev |
-| Non ajouté | films, séries, animés, drone, musique, `atrier`, enregistrements de Frigate |
+| Contenu ajouté | originaux d'Immich, données seaweedfs |
+| Non ajouté | repos de dev (`/export/dev`), films, séries, animés, drone, musique, `atrier`, enregistrements de Frigate |
 | Anciennes archives zip | laissées telles quelles dans `./backups` ; autosaver n'y touche plus |
 
 ## Hypothèses
@@ -47,8 +47,8 @@ notifications ntfy, `/run`, `/last` et `/stats`.
 - Un mot de passe de dépôt unique, `RESTIC_PASSWORD`, chiffre les deux dépôts. Il remplace la
   paire de clés PGP pour les nouvelles sauvegardes. Il doit être conservé **hors du homelab**
   (sur papier ou dans un gestionnaire extérieur) : Vaultwarden fait partie de la sauvegarde, il ne
-  peut pas garder la clé qui la déchiffre.
-- La première sauvegarde d'atlas envoie environ 70 Go ; sa durée dépend du débit montant d'atlas.
+  peut pas être le seul à garder la clé qui la déchiffre.
+- La première sauvegarde d'atlas envoie environ 66 Go ; sa durée dépend du débit montant d'atlas.
   Les dossiers de `stops` pèsent environ 11 Go au total : lors de ce premier envoi, la coupure de
   Paperless ou de Home Assistant peut durer plusieurs minutes. Les nuits suivantes, elle revient à
   quelques secondes.
@@ -78,11 +78,8 @@ atlas (`orchestrator/backup/atlas.backup.yml`) :
 | `/backups/docker-data` | volume `docker-data` | 27 Go |
 | `/backups/immich-originaux` | volume `media_media`, sous-dossier `immich-originaux` | 39 Go |
 | `/backups/s3` | volume `s3` (données de seaweedfs) | 1 Mo |
-| `/backups/dev` | `/export/dev/home` (nouveau volume local en bind) | 4,4 Go avant exclusions |
 
 athena : `/backups/docker-data` (volume `docker-data-local`, 3,8 Go hors modèles d'ollama).
-
-`/export/dev/work` n'est pas sauvegardé.
 
 ## Configuration
 
@@ -106,17 +103,9 @@ restorePaths:
   docker-data: ${ATLAS_DOCKER_DATA}
   immich-originaux: /export/media/immich-originaux
   s3: /export/s3
-  dev: /export/dev/home
 # Chemins relatifs à backupSrc, jamais sauvegardés.
 exclude:
   - docker-data/immich/upload/thumbs   # exemple, à décider au déploiement
-# Noms exclus à toute profondeur : dépendances et caches régénérables.
-excludeNames:
-  - node_modules
-  - .angular
-  - .venv
-  - __pycache__
-  - .terraform
 stops:
   - paths: [docker-data/immich/db]
     host: athena
@@ -135,11 +124,11 @@ stops:
   pendant le même arrêt.
 - `restorePath` devient `restorePaths`, un chemin d'hôte par dossier de premier niveau de
   `backupSrc`. Un dossier de premier niveau sans entrée est refusé à la validation.
-- `excludeNames` est nouveau ; `exclude` garde son sens (chemins ancrés).
+- `exclude` garde son sens (chemins relatifs à `backupSrc`).
 
 **Validation au démarrage** (en plus de celle de la 2.0.0) : `host`, `repository` et
 `RESTIC_PASSWORD` obligatoires ; `retention.daily` et `retention.monthly` positifs ; chaque
-chemin de `paths` existe et n'en chevauche aucun autre ; `excludeNames` ne contient pas de `/`.
+chemin de `paths` existe et n'en chevauche aucun autre.
 La liste des stacks interdites reste `orchestrator` et `backup` : `storage` est autorisée.
 
 ## Accès au dépôt
@@ -163,8 +152,8 @@ La liste des stacks interdites reste `orchestrator` et `backup` : `storage` est 
 3. Pour chaque entrée de `stops`, dans l'ordre : arrêt de la stack, `restic backup` de ses
    `paths`, relance. Si l'arrêt échoue, le snapshot est pris à chaud et une alerte est notée,
    comme en 2.0.0.
-4. `restic backup /backups` pour tout le reste, en excluant les chemins de `stops`, `exclude` et
-   `excludeNames`. Pas d'arrêt.
+4. `restic backup /backups` pour tout le reste, en excluant les chemins de `stops` et `exclude`.
+   Pas d'arrêt.
 5. `RESTORE.md` est sauvegardé dans son propre snapshot (`restic backup --stdin
    --stdin-filename RESTORE.md --tag restore-doc`), en dernier, pour pouvoir citer les identifiants
    de tous les snapshots de la nuit.
@@ -172,7 +161,7 @@ La liste des stacks interdites reste `orchestrator` et `backup` : `storage` est 
    supprimer, sans réécrire le dépôt.
 7. Le dimanche seulement : `restic prune`, puis `restic check --read-data-subset=n/12`, où `n`
    tourne chaque semaine (numéro de semaine modulo 12, plus 1). Toutes les données sont ainsi
-   relues en douze semaines, environ 6 Go par semaine pour atlas.
+   relues en douze semaines, environ 5,5 Go par semaine pour atlas.
 
 Chaque `restic backup` porte `--host <host>`, l'étiquette `run-<date et heure de début>`, et
 `stop` ou `reste`. L'identifiant renvoyé par `--json` (`snapshot_id` du message `summary`) est
@@ -274,7 +263,7 @@ README : installer restic, donner l'accès à la storage box, retrouver le mot d
   échoue ; `prune` et `check` seulement le dimanche, avec la bonne fraction ; exclusions
   transmises ; `RESTORE.md` cite les bons identifiants et chemins d'hôte.
 - Validation : `paths` qui se chevauchent, dossier de premier niveau sans `restorePaths`,
-  `excludeNames` avec `/`, `RESTIC_PASSWORD` absent.
+  `RESTIC_PASSWORD` absent.
 - Intégration, avec le vrai binaire restic sur un dépôt local (dossier temporaire) : sauvegarde
   d'une arborescence, restauration avec `snapshot:sous-dossier`, comparaison des contenus et des
   propriétaires. La CI installe la même version de restic que l'image ; le test est sauté si
@@ -295,7 +284,7 @@ README : installer restic, donner l'accès à la storage box, retrouver le mot d
 
 - **orchestrator** : `atlas.backup.yml` et `athena.backup.yml` (montages, `RESTIC_PASSWORD`,
   retrait de `PGP_PUBLIC_KEY`, image 3.0.0).
-- **Secrets** : nouvelle variable `RESTIC_PASSWORD`, à créer avec l'accord du propriétaire.
+- **Secrets** : `RESTIC_PASSWORD` dans `/mnt/secrets/backup/backup.env` (créé le 22/12/2026).
 - **Configs** `config-atlas.yml` et `config-athena.yml` : nouveau format, entrée `storage`.
 - **homepage** : le widget autosaver affiche `archiveBytes` ; vérifier que le libellé
   (« archive ») reste juste pour « données envoyées ».
